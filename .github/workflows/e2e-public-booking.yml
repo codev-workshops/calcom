@@ -9,6 +9,10 @@ on:
       - "apps/web/**"
       - "packages/**"
       - "playwright.config.ts"
+      - "package.json"
+      - "turbo.json"
+      - ".github/actions/yarn-install/**"
+      - ".github/actions/yarn-playwright-install/**"
       - "yarn.lock"
       - ".github/workflows/e2e-public-booking.yml"
 
