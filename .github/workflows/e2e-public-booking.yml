@@ -64,7 +64,7 @@ jobs:
       - name: Build web app
         run: yarn build
       - name: Run public booking flow tests
-        run: PLAYWRIGHT_HEADLESS=1 yarn e2e apps/web/playwright/public-booking-flow.e2e.ts --reporter=list
+        run: PLAYWRIGHT_HEADLESS=1 yarn e2e apps/web/playwright/public-booking-flow.e2e.ts
       - name: Upload Playwright results
         if: always()
         uses: actions/upload-artifact@v4
