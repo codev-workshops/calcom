@@ -1,0 +1,78 @@
+name: E2E Public Booking Flow
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches:
+      - main
+    paths:
+      - "apps/web/**"
+      - "packages/**"
+      - "playwright.config.ts"
+      - "package.json"
+      - "turbo.json"
+      - ".github/actions/yarn-install/**"
+      - ".github/actions/yarn-playwright-install/**"
+      - "yarn.lock"
+      - ".github/workflows/e2e-public-booking.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-public-booking-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  DATABASE_URL: postgresql://postgres:postgres@localhost:5432/calendso
+  DATABASE_DIRECT_URL: postgresql://postgres:postgres@localhost:5432/calendso
+  NEXT_PUBLIC_WEBAPP_URL: http://localhost:3000
+  NEXT_PUBLIC_WEBSITE_URL: http://localhost:3000
+  NEXTAUTH_URL: http://localhost:3000/api/auth
+  NEXT_PUBLIC_IS_E2E: "1"
+  CALCOM_TELEMETRY_DISABLED: "1"
+  NODE_OPTIONS: --max-old-space-size=8192
+
+jobs:
+  e2e:
+    name: E2E Public Booking Flow (Playwright)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: calendso
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate throwaway auth and encryption keys
+        run: |
+          echo "NEXTAUTH_SECRET=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+          echo "CALENDSO_ENCRYPTION_KEY=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/yarn-install
+      - uses: ./.github/actions/yarn-playwright-install
+      - run: yarn prisma generate
+      - name: Migrate and seed database
+        run: |
+          yarn workspace @calcom/prisma db-deploy
+          yarn db-seed
+      - name: Build web app
+        run: yarn build
+      - name: Run public booking flow tests
+        run: PLAYWRIGHT_HEADLESS=1 yarn e2e apps/web/playwright/public-booking-flow.e2e.ts
+      - name: Upload Playwright results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-public-booking-results
+          path: test-results
+          retention-days: 14
