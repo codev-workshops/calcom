@@ -28,7 +28,7 @@ const checkActiveBookingsLimit = async ({
         gte: new Date(),
       },
       status: {
-        in: [BookingStatus.ACCEPTED],
+        in: [BookingStatus.ACCEPTED, BookingStatus.PENDING],
       },
       attendees: {
         some: {
@@ -65,7 +65,7 @@ const checkActiveBookingsLimitAndOfferReschedule = async ({
         gte: new Date(),
       },
       status: {
-        in: [BookingStatus.ACCEPTED],
+        in: [BookingStatus.ACCEPTED, BookingStatus.PENDING],
       },
       attendees: {
         some: {
