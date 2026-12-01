@@ -29,10 +29,14 @@ const checkActiveBookingsLimit = async ({
       startTime: {
         gte: new Date(),
       },
-      // A pending booking for the requested slot is a retry that handleNewBooking returns as-is.
+      // A pending booking for the requested slot is a retry that handleNewBooking returns as-is,
+      // but only when the attendee email matches exactly, as in getValidBookingFromEventTypeForAttendee.
       OR: [
         { status: BookingStatus.ACCEPTED },
-        { status: BookingStatus.PENDING, NOT: { startTime: bookingStartTime } },
+        {
+          status: BookingStatus.PENDING,
+          NOT: { startTime: bookingStartTime, attendees: { some: { email: bookerEmail } } },
+        },
       ],
       attendees: {
         some: {
@@ -70,10 +74,14 @@ const checkActiveBookingsLimitAndOfferReschedule = async ({
       startTime: {
         gte: new Date(),
       },
-      // A pending booking for the requested slot is a retry that handleNewBooking returns as-is.
+      // A pending booking for the requested slot is a retry that handleNewBooking returns as-is,
+      // but only when the attendee email matches exactly, as in getValidBookingFromEventTypeForAttendee.
       OR: [
         { status: BookingStatus.ACCEPTED },
-        { status: BookingStatus.PENDING, NOT: { startTime: bookingStartTime } },
+        {
+          status: BookingStatus.PENDING,
+          NOT: { startTime: bookingStartTime, attendees: { some: { email: bookerEmail } } },
+        },
       ],
       attendees: {
         some: {
