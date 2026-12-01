@@ -16,10 +16,12 @@ const checkActiveBookingsLimit = async ({
   eventTypeId,
   maxActiveBookingsPerBooker,
   bookerEmail,
+  bookingStartTime,
 }: {
   eventTypeId: number;
   maxActiveBookingsPerBooker: number;
   bookerEmail: string;
+  bookingStartTime: Date;
 }): Promise<void> => {
   const bookingsCount = await prisma.booking.count({
     where: {
@@ -27,9 +29,15 @@ const checkActiveBookingsLimit = async ({
       startTime: {
         gte: new Date(),
       },
-      status: {
-        in: [BookingStatus.ACCEPTED],
-      },
+      // A pending booking for the requested slot is a retry that handleNewBooking returns as-is,
+      // but only when the attendee email matches exactly, as in getValidBookingFromEventTypeForAttendee.
+      OR: [
+        { status: BookingStatus.ACCEPTED },
+        {
+          status: BookingStatus.PENDING,
+          NOT: { startTime: bookingStartTime, attendees: { some: { email: bookerEmail } } },
+        },
+      ],
       attendees: {
         some: {
           email: {
@@ -53,10 +61,12 @@ const checkActiveBookingsLimitAndOfferReschedule = async ({
   eventTypeId,
   maxActiveBookingsPerBooker,
   bookerEmail,
+  bookingStartTime,
 }: {
   eventTypeId: number;
   maxActiveBookingsPerBooker: number;
   bookerEmail: string;
+  bookingStartTime: Date;
 }): Promise<void> => {
   const bookingsCount = await prisma.booking.findMany({
     where: {
@@ -64,9 +74,15 @@ const checkActiveBookingsLimitAndOfferReschedule = async ({
       startTime: {
         gte: new Date(),
       },
-      status: {
-        in: [BookingStatus.ACCEPTED],
-      },
+      // A pending booking for the requested slot is a retry that handleNewBooking returns as-is,
+      // but only when the attendee email matches exactly, as in getValidBookingFromEventTypeForAttendee.
+      OR: [
+        { status: BookingStatus.ACCEPTED },
+        {
+          status: BookingStatus.PENDING,
+          NOT: { startTime: bookingStartTime, attendees: { some: { email: bookerEmail } } },
+        },
+      ],
       attendees: {
         some: {
           email: {
@@ -112,11 +128,13 @@ export const checkActiveBookingsLimitForBooker = async ({
   eventTypeId,
   maxActiveBookingsPerBooker,
   bookerEmail,
+  bookingStartTime,
   offerToRescheduleLastBooking,
 }: {
   eventTypeId: number;
   maxActiveBookingsPerBooker: number | null;
   bookerEmail: string;
+  bookingStartTime: Date;
   offerToRescheduleLastBooking: boolean;
 }): Promise<void> => {
   if (!maxActiveBookingsPerBooker) {
@@ -128,8 +146,14 @@ export const checkActiveBookingsLimitForBooker = async ({
       eventTypeId,
       maxActiveBookingsPerBooker,
       bookerEmail,
+      bookingStartTime,
     });
   } else {
-    await checkActiveBookingsLimit({ eventTypeId, maxActiveBookingsPerBooker, bookerEmail });
+    await checkActiveBookingsLimit({
+      eventTypeId,
+      maxActiveBookingsPerBooker,
+      bookerEmail,
+      bookingStartTime,
+    });
   }
 };

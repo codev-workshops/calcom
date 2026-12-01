@@ -679,6 +679,7 @@ async function handler(
       eventTypeId,
       maxActiveBookingsPerBooker: eventType.maxActiveBookingsPerBooker,
       bookerEmail,
+      bookingStartTime: new Date(dayjs(reqBody.start).utc().format()),
       offerToRescheduleLastBooking: eventType.maxActiveBookingPerBookerOfferReschedule,
     });
   }
