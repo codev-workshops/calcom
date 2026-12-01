@@ -8,6 +8,9 @@ const log: ReturnType<typeof logger.getSubLogger> = logger.getSubLogger({
   prefix: ["[checkActiveBookingsLimitForBooker]"],
 });
 
+// Prisma compiles case-insensitive `equals` to ILIKE on Postgres, so LIKE wildcards must be escaped.
+const escapeLikePattern = (value: string): string => value.replace(/[\\%_]/g, "\\$&");
+
 /** If we don't need the last record then we should just use COUNT */
 const checkActiveBookingsLimit = async ({
   eventTypeId,
@@ -30,7 +33,7 @@ const checkActiveBookingsLimit = async ({
       attendees: {
         some: {
           email: {
-            equals: bookerEmail,
+            equals: escapeLikePattern(bookerEmail),
             mode: "insensitive",
           },
         },
@@ -67,7 +70,7 @@ const checkActiveBookingsLimitAndOfferReschedule = async ({
       attendees: {
         some: {
           email: {
-            equals: bookerEmail,
+            equals: escapeLikePattern(bookerEmail),
             mode: "insensitive",
           },
         },
