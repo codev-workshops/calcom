@@ -16,7 +16,7 @@ import {
 import { getMockRequestDataForBooking } from "@calcom/web/test/utils/bookingScenario/getMockRequestDataForBooking";
 import { setupAndTeardown } from "@calcom/web/test/utils/bookingScenario/setupAndTeardown";
 
-import { afterEach, beforeEach, vi } from "vitest";
+import { afterEach, beforeEach, type Mock, vi } from "vitest";
 import { describe, expect } from "vitest";
 
 import { BookingStatus } from "@calcom/prisma/enums";
@@ -28,14 +28,15 @@ vi.mock("@calcom/features/auth/lib/verifyCodeUnAuthenticated", () => ({
   verifyCodeUnAuthenticated: vi.fn(),
 }));
 
-const { mockFindManyByEmailsWithEmailVerificationSettings } = vi.hoisted(() => ({
+const {
+  mockFindManyByEmailsWithEmailVerificationSettings,
+}: { mockFindManyByEmailsWithEmailVerificationSettings: Mock } = vi.hoisted(() => ({
   mockFindManyByEmailsWithEmailVerificationSettings: vi.fn(),
 }));
 
 vi.mock("@calcom/features/users/repositories/UserRepository", async (importOriginal) => {
-  const actual = await importOriginal();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const OriginalUserRepository = (actual as any).UserRepository;
+  const actual = await importOriginal<typeof import("@calcom/features/users/repositories/UserRepository")>();
+  const OriginalUserRepository = actual.UserRepository;
 
   return {
     ...actual,
@@ -48,12 +49,12 @@ vi.mock("@calcom/features/users/repositories/UserRepository", async (importOrigi
   };
 });
 
-function addToBlacklistedEmails(emails: string[]) {
-  process.env.BLACKLISTED_GUEST_EMAILS = emails.join(",");
+function addToBlacklistedEmails(emails: string[]): void {
+  vi.stubEnv("BLACKLISTED_GUEST_EMAILS", emails.join(","));
 }
 
-function resetBlacklistedEmails() {
-  delete process.env.BLACKLISTED_GUEST_EMAILS;
+function resetBlacklistedEmails(): void {
+  vi.unstubAllEnvs();
 }
 
 beforeEach(() => {
@@ -296,6 +297,82 @@ describe("Booking Validation Specifications", () => {
       );
 
       // Second booking should be rejected
+      await expect(
+        handleNewBooking({
+          bookingData: mockBookingData,
+        })
+      ).rejects.toThrow("booker_limit_exceeded_error");
+    });
+
+    test("counts existing bookings towards the limit regardless of booker email case", async () => {
+      vi.setSystemTime(new Date("2025-01-01"));
+      const plus1DateString = "2025-01-02";
+
+      const handleNewBooking = getNewBookingHandler();
+
+      const booker = getBooker({
+        email: "booker@example.com",
+        name: "Booker",
+      });
+
+      const organizer = getOrganizer({
+        name: "Organizer",
+        email: "organizer@example.com",
+        id: 101,
+        schedules: [TestData.schedules.IstWorkHours],
+        credentials: [getGoogleCalendarCredential()],
+        selectedCalendars: [TestData.selectedCalendars.google],
+      });
+
+      await createBookingScenario(
+        getScenarioData({
+          eventTypes: [
+            {
+              id: 1,
+              slotInterval: 30,
+              length: 30,
+              maxActiveBookingsPerBooker: 1,
+              users: [
+                {
+                  id: 101,
+                },
+              ],
+            },
+          ],
+          organizer,
+          apps: [TestData.apps["google-calendar"]],
+          bookings: [
+            {
+              uid: "existing-booking-1",
+              eventTypeId: 1,
+              userId: organizer.id,
+              startTime: `${plus1DateString}T10:00:00.000Z`,
+              endTime: `${plus1DateString}T10:30:00.000Z`,
+              title: "Existing Booking",
+              status: BookingStatus.ACCEPTED,
+              attendees: [
+                {
+                  email: "BOOKER@Example.com",
+                },
+              ],
+            },
+          ],
+        })
+      );
+
+      await mockCalendarToHaveNoBusySlots("googlecalendar", {});
+
+      const mockBookingData = getMockRequestDataForBooking({
+        data: {
+          eventTypeId: 1,
+          responses: {
+            email: booker.email,
+            name: booker.name,
+            location: { optionValue: "", value: "New York" },
+          },
+        },
+      });
+
       await expect(
         handleNewBooking({
           bookingData: mockBookingData,
