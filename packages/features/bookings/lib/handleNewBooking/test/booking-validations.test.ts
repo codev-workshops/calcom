@@ -54,7 +54,7 @@ function addToBlacklistedEmails(emails: string[]): void {
 }
 
 function resetBlacklistedEmails(): void {
-  vi.unstubAllEnvs();
+  vi.stubEnv("BLACKLISTED_GUEST_EMAILS", undefined);
 }
 
 beforeEach(() => {
