@@ -456,6 +456,83 @@ describe("Booking Validation Specifications", () => {
       ).rejects.toThrow("booker_limit_exceeded_error");
     });
 
+    test("returns the existing pending booking when the booker retries the same slot at the limit", async () => {
+      vi.setSystemTime(new Date("2025-01-01"));
+      const plus1DateString = "2025-01-02";
+
+      const handleNewBooking = getNewBookingHandler();
+
+      const booker = getBooker({
+        email: "booker@example.com",
+        name: "Booker",
+      });
+
+      const organizer = getOrganizer({
+        name: "Organizer",
+        email: "organizer@example.com",
+        id: 101,
+        schedules: [TestData.schedules.IstWorkHours],
+        credentials: [getGoogleCalendarCredential()],
+        selectedCalendars: [TestData.selectedCalendars.google],
+      });
+
+      await createBookingScenario(
+        getScenarioData({
+          eventTypes: [
+            {
+              id: 1,
+              slotInterval: 30,
+              length: 30,
+              maxActiveBookingsPerBooker: 1,
+              requiresConfirmation: true,
+              users: [
+                {
+                  id: 101,
+                },
+              ],
+            },
+          ],
+          organizer,
+          apps: [TestData.apps["google-calendar"]],
+          bookings: [
+            {
+              uid: "existing-pending-booking",
+              eventTypeId: 1,
+              userId: organizer.id,
+              startTime: `${plus1DateString}T04:00:00.000Z`,
+              endTime: `${plus1DateString}T04:30:00.000Z`,
+              title: "Existing Booking",
+              status: BookingStatus.PENDING,
+              attendees: [
+                {
+                  email: "booker@example.com",
+                },
+              ],
+            },
+          ],
+        })
+      );
+
+      await mockCalendarToHaveNoBusySlots("googlecalendar", {});
+
+      const mockBookingData = getMockRequestDataForBooking({
+        data: {
+          eventTypeId: 1,
+          responses: {
+            email: booker.email,
+            name: booker.name,
+            location: { optionValue: "", value: "New York" },
+          },
+        },
+      });
+
+      const booking = await handleNewBooking({
+        bookingData: mockBookingData,
+      });
+
+      expect(booking).toEqual(expect.objectContaining({ uid: "existing-pending-booking" }));
+    });
+
     test("enforces booking limits with reschedule option when enabled", async () => {
       vi.setSystemTime(new Date("2025-01-01"));
       const plus1DateString = "2025-01-02";
