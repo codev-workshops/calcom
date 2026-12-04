@@ -163,12 +163,21 @@ describe("selectBookingHosts", () => {
       isFirstRecurringSlot: true,
       numSlotsToCheckForAvailability: 2,
     };
-    mockEnsureAvailableUsers.mockImplementation(async (eventType) => {
-      if (eventType.users.length === 1 && eventType.users[0].id === rrA.id) throw new Error("busy");
+    mockEnsureAvailableUsers.mockImplementation(async (eventType, input) => {
+      const isOnlyRrA = eventType.users.length === 1 && eventType.users[0].id === rrA.id;
+      if (isOnlyRrA && input.dateFrom === "2026-05-08T10:00:00Z") throw new Error("busy");
       return eventType.users;
     });
     const params = buildParams({ recurringBookingData });
     const result = await selectBookingHosts(params);
+
+    const rrAChecks = mockEnsureAvailableUsers.mock.calls.filter(
+      ([eventType]) => eventType.users.length === 1 && eventType.users[0].id === rrA.id
+    );
+    expect(rrAChecks.map(([, input]) => input.dateFrom)).toEqual([
+      "2026-05-01T10:00:00Z",
+      "2026-05-08T10:00:00Z",
+    ]);
 
     expect(params.luckyUserService.getLuckyUser).toHaveBeenCalledTimes(2);
     expect(params.luckyUserService.getLuckyUser.mock.calls[1][0].availableUsers).toEqual([rrB]);

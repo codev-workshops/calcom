@@ -218,7 +218,11 @@ describe("resolveBookingParticipants", () => {
   describe("buildBookingAttendees", () => {
     const originalBlacklist = process.env.BLACKLISTED_GUEST_EMAILS;
     afterEach(() => {
-      process.env.BLACKLISTED_GUEST_EMAILS = originalBlacklist;
+      if (originalBlacklist === undefined) {
+        delete process.env.BLACKLISTED_GUEST_EMAILS;
+      } else {
+        process.env.BLACKLISTED_GUEST_EMAILS = originalBlacklist;
+      }
     });
 
     it("builds the booker invitee and filters guests using env blacklist and verification settings", async () => {
