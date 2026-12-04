@@ -12,7 +12,11 @@ export function getRecurringSlotsToCheck<TSlot extends RecurringDate>(
   allRecurringDates: TSlot[],
   numSlotsToCheckForAvailability: number
 ): TSlot[] {
-  return allRecurringDates.slice(0, numSlotsToCheckForAvailability);
+  const slotsToCheck: TSlot[] = [];
+  for (let i = 0; i < allRecurringDates.length && i < numSlotsToCheckForAvailability; i++) {
+    slotsToCheck.push(allRecurringDates[i]);
+  }
+  return slotsToCheck;
 }
 
 export function partitionUsersByFixed<TUser extends { isFixed: boolean }>(
@@ -34,7 +38,8 @@ export function excludeUsersById<TUser extends { id: number }>(
   users: TUser[],
   excludedUsers: { id: number }[]
 ): TUser[] {
-  return users.filter((user) => !excludedUsers.find((existing) => existing.id === user.id));
+  const excludedIds = new Set(excludedUsers.map((user) => user.id));
+  return users.filter((user) => !excludedIds.has(user.id));
 }
 
 export function isRoundRobinHostInGroup(
@@ -88,6 +93,7 @@ export function getHostsFromFirstRecurringBooking<TUser extends { id: number; is
   users: TUser[],
   luckyUserIds: number[] | undefined
 ): { fixedHosts: TUser[]; luckyUsersFromFirstBooking: TUser[] } {
+  // keeps the original `find` truthiness check (a lucky user id of 0 never matches)
   const luckyUsersFromFirstBooking = luckyUserIds
     ? users.filter((user) => luckyUserIds.find((luckyUserId) => luckyUserId === user.id))
     : [];

@@ -42,6 +42,15 @@ describe("hostSelectionHelpers", () => {
     it("returns every slot when fewer slots exist than requested", () => {
       expect(getRecurringSlotsToCheck(dates, 10)).toEqual(dates);
     });
+
+    it("includes the slot at the rounded-up index for a fractional count", () => {
+      expect(getRecurringSlotsToCheck(dates, 1.5)).toEqual(dates.slice(0, 2));
+    });
+
+    it("returns no slots for a zero or negative count", () => {
+      expect(getRecurringSlotsToCheck(dates, 0)).toEqual([]);
+      expect(getRecurringSlotsToCheck(dates, -1)).toEqual([]);
+    });
   });
 
   describe("partitionUsersByFixed", () => {
@@ -164,6 +173,13 @@ describe("hostSelectionHelpers", () => {
         fixedHosts: [fixedA],
         luckyUsersFromFirstBooking: [rrB],
       });
+    });
+
+    it("matches a lucky user id that is 0", () => {
+      const zeroIdUser = { id: 0, email: "zero@example.com", isFixed: false };
+      expect(getHostsFromFirstRecurringBooking([zeroIdUser, rrA], [0]).luckyUsersFromFirstBooking).toEqual(
+        []
+      );
     });
 
     it("returns no lucky users when none were passed", () => {
