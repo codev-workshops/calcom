@@ -23,6 +23,7 @@ import type {
   ReassignmentUser,
 } from "./lib/reassignmentCore";
 import {
+  buildAttendeeList,
   buildEventOrganizer,
   buildReassignedBookingTitle,
   findPreviousRRHost,
@@ -267,6 +268,13 @@ export const roundRobinReassignment = async ({
     reassignedHost: reassignedRRHost,
   });
 
+  const attendees = await buildAttendeeList({
+    attendees: originalBooking.attendees,
+    newHostEmail: reassignedRRHost.email,
+    previousHostEmail: previousRRHost?.email,
+    teamMembers,
+  });
+
   const { booking, bookingLocation } = await reassignBookingRecord({
     bookingId,
     booking: originalBooking,
@@ -295,8 +303,8 @@ export const roundRobinReassignment = async ({
     newHost: reassignedRRHost,
     credentialsUser: organizer,
     hasOrganizerChanged,
-    previousHostEmail: previousRRHost?.email,
     teamMembers,
+    attendees,
     organizer: buildEventOrganizer(organizer, organizerT, true),
     bookingLocation,
     platformClientParams,

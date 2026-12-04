@@ -371,6 +371,7 @@ export async function rescheduleReassignedEvent({
   hasOrganizerChanged,
   previousHostEmail,
   teamMembers,
+  attendees: precomputedAttendees,
   ...eventParams
 }: {
   bookingId: number;
@@ -382,6 +383,8 @@ export async function rescheduleReassignedEvent({
   hasOrganizerChanged: boolean;
   previousHostEmail?: string;
   teamMembers: TeamMember[];
+  /** Pass when the attendee list must be built before the booking is updated. */
+  attendees?: Person[];
 } & Pick<
   Parameters<typeof buildReassignmentCalendarEvent>[0],
   "organizer" | "bookingLocation" | "platformClientParams" | "orgId" | "extraFields"
@@ -396,12 +399,14 @@ export async function rescheduleReassignedEvent({
   const previousHostDestinationCalendar = hasOrganizerChanged
     ? await prisma.destinationCalendar.findFirst({ where: { userId: originalOrganizer.id } })
     : null;
-  const attendees = await buildAttendeeList({
-    attendees: booking.attendees,
-    newHostEmail: newHost.email,
-    previousHostEmail,
-    teamMembers,
-  });
+  const attendees =
+    precomputedAttendees ??
+    (await buildAttendeeList({
+      attendees: booking.attendees,
+      newHostEmail: newHost.email,
+      previousHostEmail,
+      teamMembers,
+    }));
 
   const evt = buildReassignmentCalendarEvent({
     ...eventParams,
