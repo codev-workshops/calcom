@@ -1,9 +1,5 @@
-import * as Sentry from "@sentry/nextjs";
-import { z } from "zod";
-
 import { getCalendar } from "@calcom/app-store/_utils/getCalendar";
 import type { Dayjs } from "@calcom/dayjs";
-import dayjs from "@calcom/dayjs";
 import type { BookingRepository } from "@calcom/features/bookings/repositories/BookingRepository";
 import {
   getBusyTimesFromLimits,
@@ -20,28 +16,48 @@ import { getWorkingHours } from "@calcom/lib/availability";
 import { stringToDayjsZod } from "@calcom/lib/dayjs";
 import { ErrorCode } from "@calcom/lib/errorCodes";
 import { getHolidayService } from "@calcom/lib/holidays";
-import { getHolidayEmoji } from "@calcom/lib/holidays/getHolidayEmoji";
 import { HttpError } from "@calcom/lib/http-error";
 import { parseBookingLimit } from "@calcom/lib/intervalLimits/isBookingLimits";
-import { parseDurationLimit } from "@calcom/lib/intervalLimits/isDurationLimits";
 import { getPeriodStartDatesBetween as getPeriodStartDatesBetweenUtil } from "@calcom/lib/intervalLimits/utils/getPeriodStartDatesBetween";
 import logger from "@calcom/lib/logger";
 import { safeStringify } from "@calcom/lib/safeStringify";
 import { withReporting } from "@calcom/lib/sentryWrapper";
 import type {
   Booking,
-  Prisma,
   OutOfOfficeEntry,
   OutOfOfficeReason,
-  User,
+  Prisma,
   EventType as PrismaEventType,
+  User,
 } from "@calcom/prisma/client";
 import { SchedulingType } from "@calcom/prisma/enums";
 import { EventTypeMetaDataSchema } from "@calcom/prisma/zod-utils";
-import type { EventBusyDetails, IntervalLimitUnit } from "@calcom/types/Calendar";
+import type { EventBusyDetails, IntervalLimit, IntervalLimitUnit } from "@calcom/types/Calendar";
 import type { TimeRange } from "@calcom/types/schedule";
+import * as Sentry from "@sentry/nextjs";
+import { z } from "zod";
 
 import { findUsersForAvailabilityCheck } from "./findUsersForAvailabilityCheck";
+import { buildDetailedBusyTimes, toDayjsDateRanges } from "./userAvailability/busyTimes";
+import { getDateOverridesInRange } from "./userAvailability/dateOverrides";
+import { parseEventTypeLimits, resolveTeamForBookingLimits } from "./userAvailability/limits";
+import {
+  buildHolidayBlockedDates,
+  buildOutOfOfficeRanges,
+  getHolidayLookupRange,
+  mergeHolidayBlockedDates,
+} from "./userAvailability/outOfOffice";
+import {
+  buildFallbackSchedule,
+  hasScheduleTimezone,
+  isUserDefaultSchedule,
+  mapTravelSchedules,
+  pickPotentialSchedule,
+  resolveFinalTimezone,
+  resolveScheduleAvailability,
+  selectUserDefaultSchedule,
+} from "./userAvailability/schedule";
+import { buildUserWhere } from "./userAvailability/userQuery";
 
 const log = logger.getSubLogger({ prefix: ["getUserAvailability"] });
 const availabilitySchema = z
@@ -317,160 +333,102 @@ export class UserAvailabilityService {
       throw new HttpError({ statusCode: 400, message: "Invalid time range given." });
     }
 
-    const where: Prisma.UserWhereInput = {};
-    if (username) where.username = username;
-    if (userId) where.id = userId;
-
-    const user = initialData?.user || (await this.getUser(where));
+    const user = initialData?.user || (await this.getUser(buildUserWhere({ username, userId })));
 
     if (!user) {
       throw new HttpError({ statusCode: 404, message: "No user found in getUserAvailability" });
     }
 
-    let eventType: EventType | null = initialData?.eventType || null;
-    if (!eventType && eventTypeId) eventType = await this.getEventType(eventTypeId);
+    const eventType = await this.resolveEventType(initialData?.eventType, eventTypeId);
 
     /* Current logic is if a booking is in a time slot mark it as busy, but seats can have more than one attendee so grab
     current bookings with a seats event type and display them on the calendar, even if they are full */
-    let currentSeats: CurrentSeats | null = initialData?.currentSeats || null;
-    if (!currentSeats && eventType?.seatsPerTimeSlot) {
-      currentSeats = await this.getCurrentSeats(eventType, dateFrom, dateTo);
-    }
+    const currentSeats = await this.resolveCurrentSeats(
+      initialData?.currentSeats,
+      eventType,
+      dateFrom,
+      dateTo
+    );
 
-    const userSchedule = user.schedules.filter(
-      (schedule) => !user?.defaultScheduleId || schedule.id === user?.defaultScheduleId
-    )[0];
+    const userSchedule = selectUserDefaultSchedule(user.schedules, user.defaultScheduleId);
 
     const hostSchedule = eventType?.hosts?.find((host) => host.user.id === user.id)?.schedule;
 
     // TODO: It uses default timezone of user. Should we use timezone of team ?
     const fallbackTimezoneIfScheduleIsMissing = eventType?.timeZone || user.timeZone;
 
-    const fallbackSchedule = {
-      availability: [
-        {
-          startTime: new Date("1970-01-01T09:00:00Z"),
-          endTime: new Date("1970-01-01T17:00:00Z"),
-          days: [1, 2, 3, 4, 5], // Monday to Friday
-          date: null,
-        },
-      ],
-      id: 0,
-
-      timeZone: fallbackTimezoneIfScheduleIsMissing,
-    };
-
     // possible timezones that have been set by or for a user
-    const potentialSchedule = eventType?.schedule
-      ? eventType.schedule
-      : hostSchedule
-      ? hostSchedule
-      : userSchedule;
+    const potentialSchedule = pickPotentialSchedule({
+      eventTypeSchedule: eventType?.schedule,
+      hostSchedule,
+      userSchedule,
+    });
 
     // if no schedules set by or for a user, use fallbackSchedule
-    const schedule = potentialSchedule ?? fallbackSchedule;
+    const schedule = potentialSchedule ?? buildFallbackSchedule(fallbackTimezoneIfScheduleIsMissing);
 
-    const bookingLimits =
-      eventType?.bookingLimits &&
-      typeof eventType.bookingLimits === "object" &&
-      Object.keys(eventType.bookingLimits).length > 0
-        ? parseBookingLimit(eventType.bookingLimits)
-        : null;
-
-    const durationLimits =
-      eventType?.durationLimits &&
-      typeof eventType.durationLimits === "object" &&
-      Object.keys(eventType.durationLimits).length > 0
-        ? parseDurationLimit(eventType.durationLimits)
-        : null;
-
-    // TODO: only query what we need after applying limits (shrink date range)
-    const getBusyTimesStart = dateFrom.toISOString();
-    const getBusyTimesEnd = dateTo.toISOString();
+    const { bookingLimits, durationLimits } = parseEventTypeLimits(eventType);
 
     const selectedCalendars = eventType?.useEventLevelSelectedCalendars
       ? EventTypeRepository.getSelectedCalendarsFromUser({ user, eventTypeId: eventType.id })
       : user.userLevelSelectedCalendars;
 
-    const isTimezoneSet = Boolean(potentialSchedule && potentialSchedule.timeZone !== null);
+    const isTimezoneSet = hasScheduleTimezone(potentialSchedule);
 
     // this timezone is synced with google/outlook calendars timezone usingg delegated credentials
     // it's a fallback for delegated credentials users who want to sync their timezone with third party calendars
     const calendarTimezone = !isTimezoneSet ? await this.getTimezoneFromDelegatedCalendars(user) : null;
 
-    const finalTimezone =
-      !isTimezoneSet && calendarTimezone
-        ? calendarTimezone
-        : schedule?.timeZone || fallbackTimezoneIfScheduleIsMissing;
+    const finalTimezone = resolveFinalTimezone({
+      isTimezoneSet,
+      calendarTimezone,
+      scheduleTimeZone: schedule?.timeZone,
+      fallbackTimeZone: fallbackTimezoneIfScheduleIsMissing,
+    });
 
-    let busyTimesFromLimits: EventBusyDetails[] = [];
+    const busyTimesFromLimits = await this.resolveBusyTimesFromLimits({
+      user,
+      eventType,
+      bookingLimits,
+      durationLimits,
+      dateFrom,
+      dateTo,
+      duration,
+      finalTimezone,
+      initialData,
+    });
 
-    if (initialData?.busyTimesFromLimits && initialData?.eventTypeForLimits) {
-      busyTimesFromLimits = initialData.busyTimesFromLimits.get(user.id) || [];
-    } else if (eventType && (bookingLimits || durationLimits)) {
-      // Fall back to individual query if not available in initialData
-      busyTimesFromLimits = await getBusyTimesFromLimits(
-        bookingLimits,
-        durationLimits,
-        dateFrom.tz(finalTimezone),
-        dateTo.tz(finalTimezone),
-        duration,
-        eventType,
-        initialData?.busyTimesFromLimitsBookings ?? [],
-        finalTimezone,
-        initialData?.rescheduleUid ?? undefined
-      );
-    }
+    const busyTimesFromTeamLimits = await this.resolveBusyTimesFromTeamLimits({
+      user,
+      eventType,
+      dateFrom,
+      dateTo,
+      finalTimezone,
+      initialData,
+    });
 
-    const teamForBookingLimits =
-      initialData?.teamForBookingLimits ??
-      eventType?.team ??
-      (eventType?.parent?.team?.includeManagedEventsInLimits ? eventType?.parent?.team : null);
+    const busyTimes = await this.fetchCalendarBusyTimes(username, {
+      credentials: user.credentials,
+      // TODO: only query what we need after applying limits (shrink date range)
+      startTime: dateFrom.toISOString(),
+      endTime: dateTo.toISOString(),
+      eventTypeId,
+      userId: user.id,
+      userEmail: user.email,
+      username: `${user.username}`,
+      beforeEventBuffer,
+      afterEventBuffer,
+      selectedCalendars,
+      seatedEvent: !!eventType?.seatsPerTimeSlot,
+      rescheduleUid: initialData?.rescheduleUid || null,
+      duration,
+      currentBookings: initialData?.currentBookings,
+      bypassBusyCalendarTimes,
+      silentlyHandleCalendarFailures,
+      shouldServeCache,
+    });
 
-    const teamBookingLimits = parseBookingLimit(teamForBookingLimits?.bookingLimits);
-
-    let busyTimesFromTeamLimits: EventBusyDetails[] = [];
-
-    if (initialData?.teamBookingLimits && teamForBookingLimits) {
-      busyTimesFromTeamLimits = initialData.teamBookingLimits.get(user.id) || [];
-    } else if (teamForBookingLimits && teamBookingLimits) {
-      // Fall back to individual query if not available in initialData
-      busyTimesFromTeamLimits = await getBusyTimesFromTeamLimits(
-        user,
-        teamBookingLimits,
-        dateFrom.tz(finalTimezone),
-        dateTo.tz(finalTimezone),
-        teamForBookingLimits.id,
-        teamForBookingLimits.includeManagedEventsInLimits,
-        finalTimezone,
-        initialData?.rescheduleUid ?? undefined
-      );
-    }
-
-    let busyTimes = [];
-    try {
-      const busyTimesService = getBusyTimesService();
-      busyTimes = await busyTimesService.getBusyTimes({
-        credentials: user.credentials,
-        startTime: getBusyTimesStart,
-        endTime: getBusyTimesEnd,
-        eventTypeId,
-        userId: user.id,
-        userEmail: user.email,
-        username: `${user.username}`,
-        beforeEventBuffer,
-        afterEventBuffer,
-        selectedCalendars,
-        seatedEvent: !!eventType?.seatsPerTimeSlot,
-        rescheduleUid: initialData?.rescheduleUid || null,
-        duration,
-        currentBookings: initialData?.currentBookings,
-        bypassBusyCalendarTimes,
-        silentlyHandleCalendarFailures,
-        shouldServeCache,
-      });
-    } catch (error) {
-      log.error(`Error fetching busy times for user ${username}:`, error);
+    if (!busyTimes) {
       return {
         busy: [],
         timeZone: finalTimezone,
@@ -483,19 +441,14 @@ export class UserAvailabilityService {
       };
     }
 
-    const detailedBusyTimes: EventBusyDetails[] = [
-      ...busyTimes.map((a) => ({
-        ...a,
-        start: dayjs(a.start).toISOString(),
-        end: dayjs(a.end).toISOString(),
-        title: a.title,
-        source: query.withSource ? a.source : undefined,
-      })),
-      ...busyTimesFromLimits,
-      ...busyTimesFromTeamLimits,
-    ];
+    const detailedBusyTimes = buildDetailedBusyTimes({
+      calendarBusyTimes: busyTimes,
+      withSource: query.withSource,
+      busyTimesFromLimits,
+      busyTimesFromTeamLimits,
+    });
 
-    const isDefaultSchedule = userSchedule && userSchedule.id === schedule?.id;
+    const isDefaultSchedule = isUserDefaultSchedule(userSchedule, schedule);
 
     log.debug(
       `EventType: ${eventTypeId} | User: ${username} (ID: ${userId}) - usingSchedule: ${safeStringify({
@@ -506,96 +459,44 @@ export class UserAvailabilityService {
       })}`
     );
 
-    if (
-      !(
-        schedule?.availability ||
-        (eventType?.availability.length ? eventType.availability : user.availability)
-      )
-    ) {
+    const availability = resolveScheduleAvailability({
+      scheduleAvailability: schedule?.availability,
+      eventTypeAvailability: eventType?.availability,
+      userAvailability: user.availability,
+      userId: user.id,
+    });
+
+    if (!availability) {
       throw new HttpError({ statusCode: 400, message: ErrorCode.AvailabilityNotFoundInSchedule });
     }
 
-    const availability = (
-      schedule?.availability || (eventType?.availability.length ? eventType.availability : user.availability)
-    ).map((a) => ({
-      ...a,
-      userId: user.id,
-    }));
-
     const workingHours = getWorkingHours({ timeZone: finalTimezone }, availability);
 
-    const dateOverrides: TimeRange[] = [];
     // NOTE: getSchedule is currently calling this function for every user in a team event
     // but not using these values at all, wasting CPU. Adding this check here temporarily to avoid a larger refactor
     // since other callers do using this data.
-    if (returnDateOverrides) {
-      const calculateDateOverridesSpan = Sentry.startInactiveSpan({ name: "calculateDateOverrides" });
-      const availabilityWithDates = availability.filter((availability) => !!availability.date);
+    const dateOverrides = returnDateOverrides
+      ? this.calculateDateOverrides(availability, dateFrom, dateTo)
+      : [];
 
-      for (let i = 0; i < availabilityWithDates.length; i++) {
-        const override = availabilityWithDates[i];
-        const startTime = dayjs.utc(override.startTime);
-        const endTime = dayjs.utc(override.endTime);
-        const overrideStartDate = dayjs.utc(override.date).hour(startTime.hour()).minute(startTime.minute());
-        const overrideEndDate = dayjs.utc(override.date).hour(endTime.hour()).minute(endTime.minute());
-        if (
-          overrideStartDate.isBetween(dateFrom, dateTo, null, "[]") ||
-          overrideEndDate.isBetween(dateFrom, dateTo, null, "[]")
-        ) {
-          dateOverrides.push({
-            start: overrideStartDate.toDate(),
-            end: overrideEndDate.toDate(),
-          });
-        }
-      }
-
-      calculateDateOverridesSpan.end();
-    }
-
-    const outOfOfficeDays =
-      initialData?.outOfOfficeDays ??
-      (await this.dependencies.oooRepo.findUserOOODays({
-        userId: user.id,
-        dateFrom: dateFrom.toISOString(),
-        dateTo: dateTo.toISOString(),
-      }));
-
-    const datesOutOfOffice: IOutOfOfficeData = this.calculateOutOfOfficeRanges(outOfOfficeDays, availability);
-
-    const holidayBlockedDates = await this.calculateHolidayBlockedDates(
-      user.id,
-      dateFrom.toDate(),
-      dateTo.toDate(),
-      availability
-    );
-
-    for (const [date, holidayData] of Object.entries(holidayBlockedDates)) {
-      if (!datesOutOfOffice[date]) {
-        datesOutOfOffice[date] = holidayData;
-      }
-    }
+    const datesOutOfOffice = await this.resolveDatesOutOfOffice({
+      userId: user.id,
+      dateFrom,
+      dateTo,
+      availability,
+      initialOutOfOfficeDays: initialData?.outOfOfficeDays,
+    });
 
     const { dateRanges, oooExcludedDateRanges } = buildDateRanges({
       dateFrom,
       dateTo,
       availability,
       timeZone: finalTimezone,
-      travelSchedules: isDefaultSchedule
-        ? user.travelSchedules.map((schedule) => {
-            return {
-              startDate: dayjs(schedule.startDate),
-              endDate: schedule.endDate ? dayjs(schedule.endDate) : undefined,
-              timeZone: schedule.timeZone,
-            };
-          })
-        : [],
+      travelSchedules: isDefaultSchedule ? mapTravelSchedules(user.travelSchedules) : [],
       outOfOffice: datesOutOfOffice,
     });
 
-    const formattedBusyTimes = detailedBusyTimes.map((busy) => ({
-      start: dayjs(busy.start),
-      end: dayjs(busy.end),
-    }));
+    const formattedBusyTimes = toDayjsDateRanges(detailedBusyTimes);
 
     const dateRangesInWhichUserIsAvailable = subtract(dateRanges, formattedBusyTimes);
     const dateRangesInWhichUserIsAvailableWithoutOOO = subtract(oooExcludedDateRanges, formattedBusyTimes);
@@ -618,6 +519,165 @@ export class UserAvailabilityService {
     return result;
   }
 
+  private async resolveEventType(
+    initialEventType: EventType | undefined,
+    eventTypeId: number | undefined
+  ): Promise<EventType | null> {
+    const eventType = initialEventType || null;
+    if (!eventType && eventTypeId) return this.getEventType(eventTypeId);
+    return eventType;
+  }
+
+  private async resolveCurrentSeats(
+    initialCurrentSeats: CurrentSeats | undefined,
+    eventType: EventType | null,
+    dateFrom: Dayjs,
+    dateTo: Dayjs
+  ): Promise<CurrentSeats | null> {
+    const currentSeats = initialCurrentSeats || null;
+    if (!currentSeats && eventType?.seatsPerTimeSlot) {
+      return this.getCurrentSeats(eventType, dateFrom, dateTo);
+    }
+    return currentSeats;
+  }
+
+  private async resolveBusyTimesFromLimits({
+    user,
+    eventType,
+    bookingLimits,
+    durationLimits,
+    dateFrom,
+    dateTo,
+    duration,
+    finalTimezone,
+    initialData,
+  }: {
+    user: GetAvailabilityUser;
+    eventType: EventType | null;
+    bookingLimits: IntervalLimit | null;
+    durationLimits: IntervalLimit | null;
+    dateFrom: Dayjs;
+    dateTo: Dayjs;
+    duration: number | undefined;
+    finalTimezone: string;
+    initialData: GetUserAvailabilityInitialData | undefined;
+  }): Promise<EventBusyDetails[]> {
+    if (initialData?.busyTimesFromLimits && initialData?.eventTypeForLimits) {
+      return initialData.busyTimesFromLimits.get(user.id) || [];
+    }
+    if (!eventType || !(bookingLimits || durationLimits)) {
+      return [];
+    }
+    // Fall back to individual query if not available in initialData
+    return getBusyTimesFromLimits(
+      bookingLimits,
+      durationLimits,
+      dateFrom.tz(finalTimezone),
+      dateTo.tz(finalTimezone),
+      duration,
+      eventType,
+      initialData?.busyTimesFromLimitsBookings ?? [],
+      finalTimezone,
+      initialData?.rescheduleUid ?? undefined
+    );
+  }
+
+  private async resolveBusyTimesFromTeamLimits({
+    user,
+    eventType,
+    dateFrom,
+    dateTo,
+    finalTimezone,
+    initialData,
+  }: {
+    user: GetAvailabilityUser;
+    eventType: EventType | null;
+    dateFrom: Dayjs;
+    dateTo: Dayjs;
+    finalTimezone: string;
+    initialData: GetUserAvailabilityInitialData | undefined;
+  }): Promise<EventBusyDetails[]> {
+    const teamForBookingLimits = resolveTeamForBookingLimits(initialData?.teamForBookingLimits, eventType);
+
+    const teamBookingLimits = parseBookingLimit(teamForBookingLimits?.bookingLimits);
+
+    if (initialData?.teamBookingLimits && teamForBookingLimits) {
+      return initialData.teamBookingLimits.get(user.id) || [];
+    }
+    if (!teamForBookingLimits || !teamBookingLimits) {
+      return [];
+    }
+    // Fall back to individual query if not available in initialData
+    return getBusyTimesFromTeamLimits(
+      user,
+      teamBookingLimits,
+      dateFrom.tz(finalTimezone),
+      dateTo.tz(finalTimezone),
+      teamForBookingLimits.id,
+      teamForBookingLimits.includeManagedEventsInLimits,
+      finalTimezone,
+      initialData?.rescheduleUid ?? undefined
+    );
+  }
+
+  /** Returns null when fetching busy times fails; the caller then reports no availability. */
+  private async fetchCalendarBusyTimes(
+    username: string | undefined,
+    params: Parameters<ReturnType<typeof getBusyTimesService>["getBusyTimes"]>[0]
+  ) {
+    try {
+      const busyTimesService = getBusyTimesService();
+      return await busyTimesService.getBusyTimes(params);
+    } catch (error) {
+      log.error(`Error fetching busy times for user ${username}:`, error);
+      return null;
+    }
+  }
+
+  private calculateDateOverrides(
+    availability: GetUserAvailabilityParamsDTO["availability"],
+    dateFrom: Dayjs,
+    dateTo: Dayjs
+  ): TimeRange[] {
+    const calculateDateOverridesSpan = Sentry.startInactiveSpan({ name: "calculateDateOverrides" });
+    const dateOverrides = getDateOverridesInRange(availability, dateFrom, dateTo);
+    calculateDateOverridesSpan.end();
+    return dateOverrides;
+  }
+
+  private async resolveDatesOutOfOffice({
+    userId,
+    dateFrom,
+    dateTo,
+    availability,
+    initialOutOfOfficeDays,
+  }: {
+    userId: number;
+    dateFrom: Dayjs;
+    dateTo: Dayjs;
+    availability: GetUserAvailabilityParamsDTO["availability"];
+    initialOutOfOfficeDays: GetUserAvailabilityInitialData["outOfOfficeDays"];
+  }): Promise<IOutOfOfficeData> {
+    const outOfOfficeDays =
+      initialOutOfOfficeDays ??
+      (await this.dependencies.oooRepo.findUserOOODays({
+        userId,
+        dateFrom: dateFrom.toISOString(),
+        dateTo: dateTo.toISOString(),
+      }));
+
+    const datesOutOfOffice: IOutOfOfficeData = this.calculateOutOfOfficeRanges(outOfOfficeDays, availability);
+
+    const holidayBlockedDates = await this.calculateHolidayBlockedDates(
+      userId,
+      dateFrom.toDate(),
+      dateTo.toDate(),
+      availability
+    );
+
+    return mergeHolidayBlockedDates(datesOutOfOffice, holidayBlockedDates);
+  }
+
   getUserAvailability = withReporting(this._getUserAvailability.bind(this), "getUserAvailability");
 
   getPeriodStartDatesBetween = withReporting(
@@ -630,49 +690,7 @@ export class UserAvailabilityService {
     outOfOfficeDays: GetUserAvailabilityInitialData["outOfOfficeDays"],
     availability: GetUserAvailabilityParamsDTO["availability"]
   ): IOutOfOfficeData {
-    if (!outOfOfficeDays || outOfOfficeDays.length === 0) {
-      return {};
-    }
-
-    return outOfOfficeDays.reduce(
-      (acc: IOutOfOfficeData, { start, end, toUser, user, reason, notes, showNotePublicly }) => {
-        // here we should use startDate or today if start is before today
-        // consider timezone in start and end date range
-        const startDateRange = dayjs(start).utc().isBefore(dayjs().startOf("day").utc())
-          ? dayjs().utc().startOf("day")
-          : dayjs(start).utc().startOf("day");
-
-        // get number of day in the week and see if it's on the availability
-        const flattenDays = Array.from(
-          new Set(availability.flatMap((a) => ("days" in a ? a.days : [])))
-        ).sort((a, b) => a - b);
-
-        const endDateRange = dayjs(end).utc().endOf("day");
-
-        for (let date = startDateRange; date.isBefore(endDateRange); date = date.add(1, "day")) {
-          const dayNumberOnWeek = date.day();
-
-          if (!flattenDays?.includes(dayNumberOnWeek)) {
-            continue; // Skip to the next iteration if day not found in flattenDays
-          }
-
-          acc[date.format("YYYY-MM-DD")] = {
-            // @TODO:  would be good having start and end availability time here, but for now should be good
-            // you can obtain that from user availability defined outside of here
-            fromUser: { id: user.id, displayName: user.name },
-            // optional chaining destructuring toUser
-            toUser: toUser ? { id: toUser.id, displayName: toUser.name, username: toUser.username } : null,
-            reason: reason ? reason.reason : null,
-            emoji: reason ? reason.emoji : null,
-            notes: showNotePublicly ? notes || null : null,
-            showNotePublicly: showNotePublicly ?? false,
-          };
-        }
-
-        return acc;
-      },
-      {}
-    );
+    return buildOutOfOfficeRanges(outOfOfficeDays, availability);
   }
 
   async _getUsersAvailability({ users, query, initialData }: GetUsersAvailabilityProps) {
@@ -723,12 +741,7 @@ export class UserAvailabilityService {
       return {};
     }
 
-    // Holidays are stored as midnight UTC (e.g., 2025-12-25T00:00:00Z).
-    // When checking availability for a specific booking slot (e.g., 10:00-11:00),
-    // we need to expand the date range to include the full day so holidays are found.
-    // Otherwise, a booking at 10:00 wouldn't find a holiday stored at 00:00.
-    const startOfDay = dayjs(startDate).utc().startOf("day").toDate();
-    const endOfDay = dayjs(endDate).utc().endOf("day").toDate();
+    const { startOfDay, endOfDay } = getHolidayLookupRange(startDate, endDate);
 
     const holidayService = getHolidayService();
     const holidayDates = await holidayService.getHolidayDatesInRange(
@@ -742,30 +755,6 @@ export class UserAvailabilityService {
       return {};
     }
 
-    // Match OOO pattern: get working days from availability
-    const flattenDays = Array.from(new Set(availability.flatMap((a) => ("days" in a ? a.days : [])))).sort(
-      (a, b) => a - b
-    );
-
-    const result: IOutOfOfficeData = {};
-
-    for (const { date, holiday } of holidayDates) {
-      // Match OOO pattern: use dayjs.utc() to parse date string and get day of week
-      const dayOfWeek = dayjs.utc(date).day();
-
-      if (!flattenDays.includes(dayOfWeek)) {
-        continue;
-      }
-
-      // Match OOO pattern: key by the date string (already in YYYY-MM-DD UTC format)
-      result[date] = {
-        fromUser: null,
-        toUser: null,
-        reason: holiday.name,
-        emoji: getHolidayEmoji(holiday.name),
-      };
-    }
-
-    return result;
+    return buildHolidayBlockedDates(holidayDates, availability);
   }
 }
