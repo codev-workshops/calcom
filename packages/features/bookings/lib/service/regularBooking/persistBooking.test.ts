@@ -1,6 +1,7 @@
 import dayjs from "@calcom/dayjs";
 import { ErrorCode } from "@calcom/lib/errorCodes";
 import { HttpError } from "@calcom/lib/http-error";
+import { Prisma } from "@calcom/prisma/client";
 import { SchedulingType } from "@calcom/prisma/enums";
 import type { CalendarEvent } from "@calcom/types/Calendar";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -75,6 +76,9 @@ function buildParams(overrides: Partial<PersistBookingParams> = {}) {
     ...overrides,
   } as unknown as PersistBookingParams;
 }
+
+const uniqueConstraintError = () =>
+  new Prisma.PrismaClientKnownRequestError("unique", { code: "P2002", clientVersion: "test" });
 
 describe("formatAvailabilitySnapshot", () => {
   it("serialises date ranges to ISO strings", () => {
@@ -203,7 +207,7 @@ describe("persistBooking", () => {
   });
 
   it("maps unique constraint violations to a BookingConflict 409", async () => {
-    mockCreateBooking.mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002", meta: {} }));
+    mockCreateBooking.mockRejectedValue(uniqueConstraintError());
     const params = buildParams();
     const error = await persistBooking(params).catch((e) => e);
     expect(error).toBeInstanceOf(HttpError);
@@ -233,7 +237,7 @@ describe("rethrowBookingSaveError", () => {
     const logger = { error: vi.fn() } as unknown as PersistBookingParams["logger"];
     const error = (() => {
       try {
-        rethrowBookingSaveError(Object.assign(new Error("unique"), { code: "P2002", meta: {} }), 5, logger);
+        rethrowBookingSaveError(uniqueConstraintError(), 5, logger);
       } catch (e) {
         return e;
       }
