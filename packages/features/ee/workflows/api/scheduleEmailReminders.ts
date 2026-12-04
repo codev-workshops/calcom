@@ -492,7 +492,7 @@ async function dispatchReminderEmail(
       sendSendgridMail({
         ...mailData,
         batchId,
-        sendAt: dayjs(reminder.scheduledDate).unix(),
+        sendAt: Math.floor(new Date(reminder.scheduledDate).getTime() / 1000),
       })
     );
   } else {

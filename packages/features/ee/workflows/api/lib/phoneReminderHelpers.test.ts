@@ -1,6 +1,7 @@
 import { WorkflowActions, WorkflowMethods } from "@calcom/prisma/enums";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import prismaMock from "../../../../../../tests/libs/__mocks__/prismaMock";
+import { select } from "../../lib/getWorkflowReminders";
 import {
   findUnscheduledPhoneReminders,
   getAttendeeEmailFallback,
@@ -48,11 +49,7 @@ describe("phoneReminderHelpers", () => {
 
     it("queries unscheduled reminders of the method within the next two hours with fewer than 3 retries", async () => {
       prismaMock.workflowReminder.findMany.mockResolvedValue([{ id: 1 }] as never);
-      const select = { id: true };
-
-      await expect(findUnscheduledPhoneReminders(WorkflowMethods.WHATSAPP, select)).resolves.toEqual([
-        { id: 1 },
-      ]);
+      await expect(findUnscheduledPhoneReminders(WorkflowMethods.WHATSAPP)).resolves.toEqual([{ id: 1 }]);
       expect(prismaMock.workflowReminder.findMany).toHaveBeenCalledWith({
         where: {
           method: WorkflowMethods.WHATSAPP,
@@ -65,6 +62,16 @@ describe("phoneReminderHelpers", () => {
         },
         select,
       });
+    });
+
+    it("adds the extra selected fields", async () => {
+      prismaMock.workflowReminder.findMany.mockResolvedValue([]);
+
+      await findUnscheduledPhoneReminders(WorkflowMethods.SMS, { retryCount: true });
+
+      expect(prismaMock.workflowReminder.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ select: { ...select, retryCount: true } })
+      );
     });
   });
 

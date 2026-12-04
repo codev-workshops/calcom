@@ -10,7 +10,6 @@ import { NextResponse } from "next/server";
 
 import { getWhatsappTemplateFunction } from "../lib/actionHelperFunctions";
 import type { PartialWorkflowReminder } from "../lib/getWorkflowReminders";
-import { select } from "../lib/getWorkflowReminders";
 import { scheduleSmsOrFallbackEmail } from "../lib/reminders/messageDispatcher";
 import {
   getContentSidForTemplate,
@@ -29,7 +28,7 @@ export async function handler(req: NextRequest) {
   return runReminderCron<PartialWorkflowReminder>(req, {
     //find all unscheduled WHATSAPP reminders
     fetchReminders: async () =>
-      (await findUnscheduledPhoneReminders(WorkflowMethods.WHATSAPP, select)) as PartialWorkflowReminder[],
+      (await findUnscheduledPhoneReminders(WorkflowMethods.WHATSAPP)) as PartialWorkflowReminder[],
     emptyResponse: () => NextResponse.json({ ok: true }),
     processReminder: processWhatsappReminder,
     successResponse: () => NextResponse.json({ message: "WHATSAPP scheduled" }, { status: 200 }),

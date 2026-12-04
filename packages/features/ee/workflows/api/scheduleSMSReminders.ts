@@ -14,7 +14,7 @@ import { NextResponse } from "next/server";
 
 import { getSenderId } from "../lib/alphanumericSenderIdSupport";
 import type { PartialWorkflowReminder } from "../lib/getWorkflowReminders";
-import { getWorkflowRecipientEmail, select } from "../lib/getWorkflowReminders";
+import { getWorkflowRecipientEmail } from "../lib/getWorkflowReminders";
 import type { VariablesType } from "../lib/reminders/templates/customTemplate";
 import customTemplate from "../lib/reminders/templates/customTemplate";
 import smsReminderTemplate from "../lib/reminders/templates/smsReminderTemplate";
@@ -42,10 +42,7 @@ export async function handler(req: NextRequest) {
   return runReminderCron<SmsReminder>(req, {
     //find all unscheduled SMS reminders
     fetchReminders: async () =>
-      (await findUnscheduledPhoneReminders(WorkflowMethods.SMS, {
-        ...select,
-        retryCount: true,
-      })) as SmsReminder[],
+      (await findUnscheduledPhoneReminders(WorkflowMethods.SMS, { retryCount: true })) as SmsReminder[],
     emptyResponse: () => NextResponse.json({ ok: true }),
     processReminder: processSmsReminder,
     successResponse: () => NextResponse.json({ message: "SMS scheduled" }, { status: 200 }),

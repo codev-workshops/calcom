@@ -1,18 +1,19 @@
-import dayjs from "@calcom/dayjs";
 import { getTranslation } from "@calcom/lib/server/i18n";
 import prisma from "@calcom/prisma";
-import type { Prisma } from "@calcom/prisma/client";
 import type { WorkflowActions, WorkflowMethods } from "@calcom/prisma/enums";
 
 import { isAttendeeAction } from "../../lib/actionHelperFunctions";
+import { select } from "../../lib/getWorkflowReminders";
 import type { scheduleSmsOrFallbackEmail } from "../../lib/reminders/messageDispatcher";
 import type { ReminderBooking, ReminderTargetAttendee, ReminderWorkflowStep } from "./reminderCronRunner";
 
 type ScheduledNotification = Awaited<ReturnType<typeof scheduleSmsOrFallbackEmail>>;
 
+const TWO_HOURS_IN_MS = 2 * 60 * 60 * 1000;
+
 export async function findUnscheduledPhoneReminders(
   method: WorkflowMethods,
-  select: Prisma.WorkflowReminderSelect
+  extraSelect?: { retryCount: true }
 ): Promise<unknown[]> {
   return prisma.workflowReminder.findMany({
     where: {
@@ -20,13 +21,13 @@ export async function findUnscheduledPhoneReminders(
       scheduled: false,
       scheduledDate: {
         gte: new Date(),
-        lte: dayjs().add(2, "hour").toISOString(),
+        lte: new Date(Date.now() + TWO_HOURS_IN_MS).toISOString(),
       },
       retryCount: {
         lt: 3, // Don't continue retrying if it's already failed 3 times
       },
     },
-    select,
+    select: { ...select, ...extraSelect },
   });
 }
 
