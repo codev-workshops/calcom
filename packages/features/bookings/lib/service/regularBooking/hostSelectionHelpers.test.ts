@@ -175,7 +175,7 @@ describe("hostSelectionHelpers", () => {
       });
     });
 
-    it("matches a lucky user id that is 0", () => {
+    it("never matches a lucky user id of 0, like the original find check", () => {
       const zeroIdUser = { id: 0, email: "zero@example.com", isFixed: false };
       expect(getHostsFromFirstRecurringBooking([zeroIdUser, rrA], [0]).luckyUsersFromFirstBooking).toEqual(
         []
