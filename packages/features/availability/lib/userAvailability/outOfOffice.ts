@@ -3,10 +3,9 @@ import dayjs from "@calcom/dayjs";
 import type { DateOverride, WorkingHours } from "@calcom/features/schedules/lib/date-ranges";
 import { getHolidayEmoji } from "@calcom/lib/holidays/getHolidayEmoji";
 
-import type { GetUserAvailabilityInitialData, IOutOfOfficeData } from "../getUserAvailability";
+import type { IOutOfOfficeData, OutOfOfficeDay } from "./types";
 
 type Availability = (DateOverride | WorkingHours)[];
-type OutOfOfficeDay = NonNullable<GetUserAvailabilityInitialData["outOfOfficeDays"]>[number];
 
 /** Sorted, de-duplicated week days (0 = Sunday) that have working hours. */
 export function getWorkingDays(availability: Availability): number[] {
@@ -14,9 +13,9 @@ export function getWorkingDays(availability: Availability): number[] {
 }
 
 /** Start of the OOO range in UTC, never earlier than the start of today. */
-function getOutOfOfficeRangeStart(start: Date): Dayjs {
-  return dayjs(start).utc().isBefore(dayjs().startOf("day").utc())
-    ? dayjs().utc().startOf("day")
+function getOutOfOfficeRangeStart(start: Date, now: () => Dayjs): Dayjs {
+  return dayjs(start).utc().isBefore(now().startOf("day").utc())
+    ? now().utc().startOf("day")
     : dayjs(start).utc().startOf("day");
 }
 
@@ -39,15 +38,16 @@ function toOutOfOfficeEntry({
 
 /** Keys every working day (UTC, `YYYY-MM-DD`) covered by an OOO entry to that entry's details. */
 export function buildOutOfOfficeRanges(
-  outOfOfficeDays: GetUserAvailabilityInitialData["outOfOfficeDays"],
-  availability: Availability
+  outOfOfficeDays: OutOfOfficeDay[] | undefined,
+  availability: Availability,
+  now: () => Dayjs = () => dayjs()
 ): IOutOfOfficeData {
   if (!outOfOfficeDays || outOfOfficeDays.length === 0) {
     return {};
   }
 
   return outOfOfficeDays.reduce((acc: IOutOfOfficeData, outOfOfficeDay) => {
-    const startDateRange = getOutOfOfficeRangeStart(outOfOfficeDay.start);
+    const startDateRange = getOutOfOfficeRangeStart(outOfOfficeDay.start, now);
     const workingDays = getWorkingDays(availability);
     const endDateRange = dayjs(outOfOfficeDay.end).utc().endOf("day");
 

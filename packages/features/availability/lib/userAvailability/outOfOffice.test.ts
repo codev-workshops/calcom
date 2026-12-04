@@ -1,3 +1,4 @@
+import dayjs from "@calcom/dayjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -84,6 +85,15 @@ describe("buildOutOfOfficeRanges", () => {
       [workingHours([0, 1, 2, 3, 4, 5, 6])]
     );
     expect(Object.keys(result)).toEqual(["2025-06-01", "2025-06-02", "2025-06-03"]);
+  });
+
+  it("uses the injected clock for the start-of-today cutoff", () => {
+    const result = buildOutOfOfficeRanges(
+      [oooEntry("2025-05-20T00:00:00Z", "2025-06-12T00:00:00Z")],
+      [workingHours([0, 1, 2, 3, 4, 5, 6])],
+      () => dayjs.utc("2025-06-10T08:00:00Z")
+    );
+    expect(Object.keys(result)).toEqual(["2025-06-10", "2025-06-11", "2025-06-12"]);
   });
 
   it("uses the UTC day of an entry given with a non-UTC offset", () => {

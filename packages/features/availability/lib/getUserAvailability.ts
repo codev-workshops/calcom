@@ -22,14 +22,7 @@ import { getPeriodStartDatesBetween as getPeriodStartDatesBetweenUtil } from "@c
 import logger from "@calcom/lib/logger";
 import { safeStringify } from "@calcom/lib/safeStringify";
 import { withReporting } from "@calcom/lib/sentryWrapper";
-import type {
-  Booking,
-  OutOfOfficeEntry,
-  OutOfOfficeReason,
-  Prisma,
-  EventType as PrismaEventType,
-  User,
-} from "@calcom/prisma/client";
+import type { Booking, Prisma, EventType as PrismaEventType } from "@calcom/prisma/client";
 import { SchedulingType } from "@calcom/prisma/enums";
 import { EventTypeMetaDataSchema } from "@calcom/prisma/zod-utils";
 import type { EventBusyDetails, IntervalLimit, IntervalLimitUnit } from "@calcom/types/Calendar";
@@ -57,7 +50,10 @@ import {
   resolveScheduleAvailability,
   selectUserDefaultSchedule,
 } from "./userAvailability/schedule";
+import type { IOutOfOfficeData, OutOfOfficeDay } from "./userAvailability/types";
 import { buildUserWhere } from "./userAvailability/userQuery";
+
+export type { IFromUser, IOutOfOfficeData, IToUser } from "./userAvailability/types";
 
 const log = logger.getSubLogger({ prefix: ["getUserAvailability"] });
 const availabilitySchema = z
@@ -96,11 +92,7 @@ export type GetUserAvailabilityInitialData = {
       seatsReferences: number;
     };
   })[];
-  outOfOfficeDays?: (Pick<OutOfOfficeEntry, "id" | "start" | "end" | "notes" | "showNotePublicly"> & {
-    user: Pick<User, "id" | "name">;
-    toUser: Pick<User, "id" | "username" | "name"> | null;
-    reason: Pick<OutOfOfficeReason, "id" | "emoji" | "reason"> | null;
-  })[];
+  outOfOfficeDays?: OutOfOfficeDay[];
   busyTimesFromLimitsBookings: EventBusyDetails[];
   busyTimesFromLimits?: Map<number, EventBusyDetails[]>;
   eventTypeForLimits?: {
@@ -144,28 +136,6 @@ export type GetUserAvailabilityResult = Awaited<
 
 interface GetUserAvailabilityParamsDTO {
   availability: (DateOverride | WorkingHours)[];
-}
-
-export interface IFromUser {
-  id: number;
-  displayName: string | null;
-}
-
-export interface IToUser {
-  id: number;
-  username: string | null;
-  displayName: string | null;
-}
-
-export interface IOutOfOfficeData {
-  [key: string]: {
-    fromUser: IFromUser | null;
-    toUser?: IToUser | null;
-    reason?: string | null;
-    emoji?: string | null;
-    notes?: string | null;
-    showNotePublicly?: boolean;
-  };
 }
 
 type GetUsersAvailabilityProps = {
