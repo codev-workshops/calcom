@@ -1,17 +1,7 @@
-import process from "node:process";
 import processExternalId from "@calcom/app-store/_utils/calendars/processExternalId";
 import { getPaymentAppData } from "@calcom/app-store/_utils/payments/getPaymentAppData";
-import {
-  enrichHostsWithDelegationCredentials,
-  getFirstDelegationConferencingCredentialAppLocation,
-} from "@calcom/app-store/delegationCredential";
 import { metadata as GoogleMeetMetadata } from "@calcom/app-store/googlevideo/_metadata";
-import {
-  getLocationValueForDB,
-  MeetLocationType,
-  OrganizerDefaultConferencingAppType,
-} from "@calcom/app-store/locations";
-import { getAppFromSlug } from "@calcom/app-store/utils";
+import { getLocationValueForDB, MeetLocationType } from "@calcom/app-store/locations";
 import {
   eventTypeAppMetadataOptionalSchema,
   eventTypeMetaDataSchemaWithTypedApps,
@@ -58,11 +48,9 @@ import {
   scheduleTrigger,
 } from "@calcom/features/webhooks/lib/scheduleTrigger";
 import type { EventPayloadType, EventTypeInfo } from "@calcom/features/webhooks/lib/sendPayload";
-import { groupHostsByGroupId } from "@calcom/lib/bookings/hostGroupUtils";
 import { getVideoCallUrlFromCalEvent } from "@calcom/lib/CalEventParser";
-import { DEFAULT_GROUP_ID, ENABLE_ASYNC_TASKER } from "@calcom/lib/constants";
+import { ENABLE_ASYNC_TASKER } from "@calcom/lib/constants";
 import { ErrorCode } from "@calcom/lib/errorCodes";
-import { extractBaseEmail } from "@calcom/lib/extract-base-email";
 import getOrgIdFromMemberOrTeamId from "@calcom/lib/getOrgIdFromMemberOrTeamId";
 import { getTeamIdFromEventType } from "@calcom/lib/getTeamIdFromEventType";
 import { HttpError } from "@calcom/lib/http-error";
@@ -82,14 +70,12 @@ import {
   WebhookTriggerEvents,
   WorkflowTriggerEvents,
 } from "@calcom/prisma/enums";
-import { userMetadata as userMetadataSchema } from "@calcom/prisma/zod-utils";
 import type {
   AdditionalInformation,
   AppsStatus,
   CalEventResponses,
   CalendarEvent,
 } from "@calcom/types/Calendar";
-import type { CredentialForCalendarService } from "@calcom/types/Credential";
 import type { EventResult, PartialReference } from "@calcom/types/EventManager";
 import short, { uuid } from "short-uuid";
 import { v5 as uuidv5 } from "uuid";
@@ -102,11 +88,9 @@ import type { LuckyUserService } from "../getLuckyUser";
 import { addVideoCallDataToEvent } from "../handleNewBooking/addVideoCallDataToEvent";
 import type { Booking } from "../handleNewBooking/createBooking";
 import { createBooking } from "../handleNewBooking/createBooking";
-import { ensureAvailableUsers } from "../handleNewBooking/ensureAvailableUsers";
 import { getBookingData } from "../handleNewBooking/getBookingData";
 import { getCustomInputsResponses } from "../handleNewBooking/getCustomInputsResponses";
 import { getEventType } from "../handleNewBooking/getEventType";
-import type { getEventTypeResponse } from "../handleNewBooking/getEventTypesFromDB";
 import { getLocationValuesForDb } from "../handleNewBooking/getLocationValuesForDb";
 import { getRequiresConfirmationFlags } from "../handleNewBooking/getRequiresConfirmationFlags";
 import { getVideoCallDetails } from "../handleNewBooking/getVideoCallDetails";
@@ -114,18 +98,25 @@ import { handleAppsStatus } from "../handleNewBooking/handleAppsStatus";
 import { loadAndValidateUsers } from "../handleNewBooking/loadAndValidateUsers";
 import type { BookingType } from "../handleNewBooking/originalRescheduledBookingUtils";
 import { scheduleNoShowTriggers } from "../handleNewBooking/scheduleNoShowTriggers";
-import type { IEventTypePaymentCredentialType, Invitee, IsFixedAwareUser } from "../handleNewBooking/types";
+import type { IEventTypePaymentCredentialType } from "../handleNewBooking/types";
 import { validateBookingTimeIsNotOutOfBounds } from "../handleNewBooking/validateBookingTimeIsNotOutOfBounds";
 import { validateEventLength } from "../handleNewBooking/validateEventLength";
 import handleSeats from "../handleSeats/handleSeats";
 import type { IBookingService } from "../interfaces/IBookingService";
 import { findExistingAttendeeBookingResponse } from "./regularBooking/findExistingAttendeeBooking";
+import { resolveOrganizerUser } from "./regularBooking/hostSelectionHelpers";
+import {
+  buildBookingAttendees,
+  getAttendeeLocaleOnReschedule,
+  resolveBookingLocationType,
+} from "./regularBooking/resolveBookingParticipants";
 import {
   isNormalOrFirstRecurringBooking,
   resolveRescheduleBookingContext,
   validateRescheduleRestrictions,
 } from "./regularBooking/resolveRescheduleContext";
 import { resolveSeatedBookingState } from "./regularBooking/resolveSeatedBookingHosts";
+import { selectBookingHosts } from "./regularBooking/selectBookingHosts";
 import {
   assertBookerEmailNotBlocked,
   checkActiveBookingsLimitForNewBooking,
@@ -141,16 +132,6 @@ import {
 } from "./regularBooking/validateEventType";
 
 const translator = short();
-
-type IsFixedAwareUserWithCredentials = Omit<IsFixedAwareUser, "credentials"> & {
-  credentials: CredentialForCalendarService[];
-};
-
-function assertNonEmptyArray<T>(arr: T[]): asserts arr is [T, ...T[]] {
-  if (arr.length === 0) {
-    throw new Error("Array should have at least one item, but it's empty");
-  }
-}
 
 function getICalSequence(originalRescheduledBooking: BookingType | null) {
   // If new booking set the sequence to 0
@@ -695,8 +676,6 @@ async function handler(
 
   const isTeamEventType = isTeamSchedulingType(eventType.schedulingType);
 
-  const shouldServeCache = false;
-
   tracingLogger.info(
     `Booking eventType ${eventTypeId} started`,
     safeStringify({
@@ -789,7 +768,6 @@ async function handler(
     });
   }
 
-  let luckyUserResponse;
   const seatedBookingState = await resolveSeatedBookingState({
     seatsPerTimeSlot: eventType.seatsPerTimeSlot,
     eventTypeId: eventType.id,
@@ -798,425 +776,69 @@ async function handler(
     users,
     prismaClient: deps.prismaClient,
   });
-  const isFirstSeat = seatedBookingState.isFirstSeat;
-  users = seatedBookingState.users;
-  let availableUsers: IsFixedAwareUser[] = [];
 
-  //checks what users are available
-  if (isFirstSeat) {
-    const eventTypeWithUsers: Omit<getEventTypeResponse, "users"> & {
-      users: IsFixedAwareUserWithCredentials[];
-    } = {
-      ...eventType,
-      minimumRescheduleNotice: eventType.minimumRescheduleNotice ?? null,
-      users: users as IsFixedAwareUserWithCredentials[],
-      ...(eventType.recurringEvent && {
-        recurringEvent: {
-          ...eventType.recurringEvent,
-          count: recurringCount || eventType.recurringEvent.count,
-        },
-      }),
-    };
-    if (
-      input.bookingData.allRecurringDates &&
-      input.bookingData.isFirstRecurringSlot &&
-      input.bookingData.numSlotsToCheckForAvailability
-    ) {
-      const isTeamEvent =
-        eventType.schedulingType === SchedulingType.COLLECTIVE ||
-        eventType.schedulingType === SchedulingType.ROUND_ROBIN;
-
-      const fixedUsers = isTeamEvent
-        ? eventTypeWithUsers.users.filter((user: IsFixedAwareUserWithCredentials) => user.isFixed)
-        : [];
-
-      for (
-        let i = 0;
-        i < input.bookingData.allRecurringDates.length &&
-        i < input.bookingData.numSlotsToCheckForAvailability;
-        i++
-      ) {
-        const start = input.bookingData.allRecurringDates[i].start;
-        const end = input.bookingData.allRecurringDates[i].end;
-        if (isTeamEvent) {
-          // each fixed user must be available
-          for (const key in fixedUsers) {
-            if (!skipAvailabilityCheck) {
-              await ensureAvailableUsers(
-                { ...eventTypeWithUsers, users: [fixedUsers[key]] },
-                {
-                  dateFrom: dayjs(start).tz(reqBody.timeZone).format(),
-                  dateTo: dayjs(end).tz(reqBody.timeZone).format(),
-                  timeZone: reqBody.timeZone,
-                  originalRescheduledBooking: originalRescheduledBooking ?? null,
-                },
-                tracingLogger,
-                shouldServeCache
-              );
-            }
-          }
-        } else {
-          if (!skipAvailabilityCheck) {
-            await ensureAvailableUsers(
-              eventTypeWithUsers,
-              {
-                dateFrom: dayjs(start).tz(reqBody.timeZone).format(),
-                dateTo: dayjs(end).tz(reqBody.timeZone).format(),
-                timeZone: reqBody.timeZone,
-                originalRescheduledBooking,
-              },
-              tracingLogger,
-              shouldServeCache
-            );
-          }
-        }
-      }
-    }
-
-    if (!input.bookingData.allRecurringDates || input.bookingData.isFirstRecurringSlot) {
-      try {
-        if (!skipAvailabilityCheck) {
-          availableUsers = await ensureAvailableUsers(
-            { ...eventTypeWithUsers, users: [...qualifiedRRUsers, ...fixedUsers] as IsFixedAwareUser[] },
-            {
-              dateFrom: dayjs(reqBody.start).tz(reqBody.timeZone).format(),
-              dateTo: dayjs(reqBody.end).tz(reqBody.timeZone).format(),
-              timeZone: reqBody.timeZone,
-              originalRescheduledBooking,
-            },
-            tracingLogger,
-            shouldServeCache
-          );
-        } else {
-          availableUsers = [...qualifiedRRUsers, ...fixedUsers] as IsFixedAwareUser[];
-        }
-      } catch {
-        if (additionalFallbackRRUsers.length) {
-          tracingLogger.debug(
-            "Qualified users not available, check for fallback users",
-            safeStringify({
-              qualifiedRRUsers: qualifiedRRUsers.map((user) => user.id),
-              additionalFallbackRRUsers: additionalFallbackRRUsers.map((user) => user.id),
-            })
-          );
-          // can happen when contact owner not available for 2 weeks or fairness would block at least 2 weeks
-          // use fallback instead
-          if (!skipAvailabilityCheck) {
-            availableUsers = await ensureAvailableUsers(
-              {
-                ...eventTypeWithUsers,
-                users: [...additionalFallbackRRUsers, ...fixedUsers] as IsFixedAwareUser[],
-              },
-              {
-                dateFrom: dayjs(reqBody.start).tz(reqBody.timeZone).format(),
-                dateTo: dayjs(reqBody.end).tz(reqBody.timeZone).format(),
-                timeZone: reqBody.timeZone,
-                originalRescheduledBooking,
-              },
-              tracingLogger,
-              shouldServeCache
-            );
-          } else {
-            availableUsers = [...additionalFallbackRRUsers, ...fixedUsers] as IsFixedAwareUser[];
-          }
-        } else {
-          tracingLogger.debug(
-            "Qualified users not available, no fallback users",
-            safeStringify({
-              qualifiedRRUsers: qualifiedRRUsers.map((user) => user.id),
-            })
-          );
-          throw new Error(ErrorCode.NoAvailableUsersFound);
-        }
-      }
-
-      const fixedUserPool: IsFixedAwareUser[] = [];
-      const nonFixedUsers: IsFixedAwareUser[] = [];
-
-      availableUsers.forEach((user) => {
-        if (user.isFixed) {
-          fixedUserPool.push(user);
-        } else {
-          nonFixedUsers.push(user);
-        }
-      });
-
-      // Group non-fixed users by their group IDs
-      const luckyUserPools = groupHostsByGroupId({
-        hosts: nonFixedUsers,
-        hostGroups: eventType.hostGroups,
-      });
-
-      const notAvailableLuckyUsers: typeof users = [];
-
-      tracingLogger.debug(
-        "Computed available users",
-        safeStringify({
-          availableUsers: availableUsers.map((user) => user.id),
-          luckyUserPools: Object.fromEntries(
-            Object.entries(luckyUserPools).map(([groupId, users]) => [groupId, users.map((user) => user.id)])
-          ),
-        })
-      );
-
-      const luckyUsers: typeof users = [];
-      // loop through all non-fixed hosts and get the lucky users
-      // This logic doesn't run when contactOwner is used because in that case, luckUsers.length === 1
-      for (const [groupId, luckyUserPool] of Object.entries(luckyUserPools)) {
-        let luckUserFound = false;
-        while (luckyUserPool.length > 0 && !luckUserFound) {
-          const freeUsers = luckyUserPool.filter(
-            (user) => !luckyUsers.concat(notAvailableLuckyUsers).find((existing) => existing.id === user.id)
-          );
-          // no more freeUsers after subtracting notAvailableLuckyUsers from luckyUsers :(
-          if (freeUsers.length === 0) break;
-          assertNonEmptyArray(freeUsers); // make sure TypeScript knows it too with an assertion; the error will never be thrown.
-          // freeUsers is ensured
-
-          const userIdsSet = new Set(users.map((user) => user.id));
-          const firstUserOrgId = await getOrgIdFromMemberOrTeamId({
-            memberId: eventTypeWithUsers.users[0].id ?? null,
-            teamId: eventType.teamId,
-          });
-          const newLuckyUser = await deps.luckyUserService.getLuckyUser({
-            // find a lucky user that is not already in the luckyUsers array
-            availableUsers: freeUsers,
-            // only hosts from the same group
-            allRRHosts: (
-              await enrichHostsWithDelegationCredentials({
-                orgId: firstUserOrgId ?? null,
-                hosts: eventTypeWithUsers.hosts,
-              })
-            ).filter(
-              (host) =>
-                !host.isFixed &&
-                userIdsSet.has(host.user.id) &&
-                (host.groupId === groupId || (!host.groupId && groupId === DEFAULT_GROUP_ID))
-            ),
-            eventType,
-            routingFormResponse,
-            meetingStartTime: new Date(reqBody.start),
-          });
-          if (!newLuckyUser) {
-            break; // prevent infinite loop
-          }
-          if (
-            input.bookingData.isFirstRecurringSlot &&
-            eventType.schedulingType === SchedulingType.ROUND_ROBIN &&
-            input.bookingData.numSlotsToCheckForAvailability &&
-            input.bookingData.allRecurringDates
-          ) {
-            // for recurring round robin events check if lucky user is available for next slots
-            try {
-              for (
-                let i = 0;
-                i < input.bookingData.allRecurringDates.length &&
-                i < input.bookingData.numSlotsToCheckForAvailability;
-                i++
-              ) {
-                const start = input.bookingData.allRecurringDates[i].start;
-                const end = input.bookingData.allRecurringDates[i].end;
-
-                if (!skipAvailabilityCheck) {
-                  await ensureAvailableUsers(
-                    { ...eventTypeWithUsers, users: [newLuckyUser] },
-                    {
-                      dateFrom: dayjs(start).tz(reqBody.timeZone).format(),
-                      dateTo: dayjs(end).tz(reqBody.timeZone).format(),
-                      timeZone: reqBody.timeZone,
-                      originalRescheduledBooking,
-                    },
-                    tracingLogger,
-                    shouldServeCache
-                  );
-                }
-              }
-              // if no error, then lucky user is available for the next slots
-              luckyUsers.push(newLuckyUser);
-              luckUserFound = true;
-            } catch {
-              notAvailableLuckyUsers.push(newLuckyUser);
-              tracingLogger.info(
-                `Round robin host ${newLuckyUser.name} not available for first two slots. Trying to find another host.`
-              );
-            }
-          } else {
-            luckyUsers.push(newLuckyUser);
-            luckUserFound = true;
-          }
-        }
-      }
-
-      // ALL fixed users must be available
-      if (fixedUserPool.length !== users.filter((user) => user.isFixed).length) {
-        throw new Error(ErrorCode.FixedHostsUnavailableForBooking);
-      }
-
-      const roundRobinHosts = eventType.hosts.filter((host) => !host.isFixed);
-
-      const hostGroups = groupHostsByGroupId({
-        hosts: roundRobinHosts,
-        hostGroups: eventType.hostGroups,
-      });
-
-      // Filter out host groups that have no hosts in them
-      const nonEmptyHostGroups = Object.fromEntries(
-        Object.entries(hostGroups).filter(([, hosts]) => hosts.length > 0)
-      );
-      // If there are RR hosts, we need to find a lucky user
-      if (
-        [...qualifiedRRUsers, ...additionalFallbackRRUsers].length > 0 &&
-        luckyUsers.length !== (Object.keys(nonEmptyHostGroups).length || 1)
-      ) {
-        throw new Error(ErrorCode.RoundRobinHostsUnavailableForBooking);
-      }
-
-      // Pushing fixed user before the luckyUser guarantees the (first) fixed user as the organizer.
-      users = [...fixedUserPool, ...luckyUsers];
-      luckyUserResponse = { luckyUsers: luckyUsers.map((u) => u.id) };
-      troubleshooterData = {
-        ...troubleshooterData,
-        luckyUsers: luckyUsers.map((u) => u.id),
-        fixedUsers: fixedUserPool.map((u) => u.id),
-        luckyUserPool: Object.values(luckyUserPools)
-          .flat()
-          .map((u) => u.id),
-      };
-    } else if (
-      input.bookingData.allRecurringDates &&
-      eventType.schedulingType === SchedulingType.ROUND_ROBIN
-    ) {
-      // all recurring slots except the first one
-      const luckyUsersFromFirstBooking = luckyUsers
-        ? eventTypeWithUsers.users.filter((user) => luckyUsers.find((luckyUserId) => luckyUserId === user.id))
-        : [];
-      const fixedHosts = eventTypeWithUsers.users.filter((user: IsFixedAwareUser) => user.isFixed);
-      users = [...fixedHosts, ...luckyUsersFromFirstBooking];
-      troubleshooterData = {
-        ...troubleshooterData,
-        luckyUsersFromFirstBooking: luckyUsersFromFirstBooking.map((u) => u.id),
-        fixedUsers: fixedHosts.map((u) => u.id),
-      };
-    }
-  }
-
-  if (users.length === 0 && eventType.schedulingType === SchedulingType.ROUND_ROBIN) {
-    tracingLogger.error(`No available users found for round robin event.`);
-    throw new Error(ErrorCode.RoundRobinHostsUnavailableForBooking);
-  }
+  const hostSelection = await selectBookingHosts({
+    eventType,
+    users: seatedBookingState.users,
+    qualifiedRRUsers,
+    additionalFallbackRRUsers,
+    fixedUsers,
+    isFirstSeat: seatedBookingState.isFirstSeat,
+    recurringCount,
+    recurringBookingData: input.bookingData,
+    luckyUserIdsFromFirstBooking: luckyUsers,
+    startTime: reqBody.start,
+    endTime: reqBody.end,
+    timeZone: reqBody.timeZone,
+    originalRescheduledBooking,
+    skipAvailabilityCheck,
+    routingFormResponse,
+    luckyUserService: deps.luckyUserService,
+    logger: tracingLogger,
+  });
+  users = hostSelection.users;
+  const { availableUsers, luckyUserResponse } = hostSelection;
+  troubleshooterData = { ...troubleshooterData, ...hostSelection.troubleshooterData };
 
   // If the team member is requested then they should be the organizer
-  const organizerUser = reqBody.teamMemberEmail
-    ? (users.find((user) => user.email === reqBody.teamMemberEmail) ?? users[0])
-    : users[0];
+  const organizerUser = resolveOrganizerUser(users, reqBody.teamMemberEmail);
 
   const tOrganizer = await getTranslation(organizerUser?.locale ?? "en", "common");
   const allCredentials = await getAllCredentialsIncludeServiceAccountKey(organizerUser, eventType);
 
-  // If the Organizer himself is rescheduling, the booker should be sent the communication in his timezone and locale.
-  const attendeeInfoOnReschedule =
-    userReschedulingIsOwner && originalRescheduledBooking
-      ? originalRescheduledBooking.attendees.find((attendee) => attendee.email === bookerEmail)
-      : null;
-
-  const attendeeLanguage = attendeeInfoOnReschedule ? attendeeInfoOnReschedule.locale : language;
-  const attendeeTimezone = attendeeInfoOnReschedule ? attendeeInfoOnReschedule.timeZone : reqBody.timeZone;
+  const { attendeeLanguage, attendeeTimezone } = getAttendeeLocaleOnReschedule({
+    userReschedulingIsOwner,
+    originalRescheduledBookingAttendees: originalRescheduledBooking?.attendees,
+    bookerEmail,
+    language,
+    timeZone: reqBody.timeZone,
+  });
 
   const tAttendees = await getTranslation(attendeeLanguage ?? "en", "common");
 
   const isManagedEventType = !!eventType.parentId;
 
-  // If location passed is empty , use default location of event
-  // If location of event is not set , use host default
-  if (locationBodyString.trim().length == 0) {
-    if (eventType.locations.length > 0) {
-      locationBodyString = eventType.locations[0].type;
-    } else {
-      locationBodyString = OrganizerDefaultConferencingAppType;
-    }
-  }
+  ({ locationBodyString, organizerOrFirstDynamicGroupMemberDefaultLocationUrl } = resolveBookingLocationType({
+    locationBodyString,
+    organizerOrFirstDynamicGroupMemberDefaultLocationUrl,
+    eventTypeLocations: eventType.locations,
+    firstUserCredentials: firstUser.credentials,
+    organizerMetadata: organizerUser.metadata,
+    useOrganizerAppLink: isManagedEventType || isTeamEventType,
+  }));
 
-  const organizationDefaultLocation = getFirstDelegationConferencingCredentialAppLocation({
-    credentials: firstUser.credentials,
+  const { invitee, guests } = await buildBookingAttendees({
+    booker: { email: bookerEmail, fullName, phoneNumber: bookerPhoneNumber, name: bookerName },
+    attendeeTimezone,
+    attendeeLanguage,
+    tAttendees,
+    tGuests,
+    reqGuests,
+    isTeamEventType,
+    hostEmails: users.map((user) => user.email),
+    userRepository: deps.userRepository,
+    logger: tracingLogger,
   });
-
-  // use host default
-  if (locationBodyString == OrganizerDefaultConferencingAppType) {
-    const metadataParseResult = userMetadataSchema.safeParse(organizerUser.metadata);
-    const organizerMetadata = metadataParseResult.success ? metadataParseResult.data : undefined;
-    if (organizerMetadata?.defaultConferencingApp?.appSlug) {
-      const app = getAppFromSlug(organizerMetadata?.defaultConferencingApp?.appSlug);
-      locationBodyString = app?.appData?.location?.type || locationBodyString;
-      if (isManagedEventType || isTeamEventType) {
-        organizerOrFirstDynamicGroupMemberDefaultLocationUrl =
-          organizerMetadata?.defaultConferencingApp?.appLink;
-      }
-    } else if (organizationDefaultLocation) {
-      locationBodyString = organizationDefaultLocation;
-    } else {
-      locationBodyString = "integrations:daily";
-    }
-  }
-
-  const invitee: Invitee = [
-    {
-      email: bookerEmail,
-      name: fullName,
-      phoneNumber: bookerPhoneNumber,
-      firstName: (typeof bookerName === "object" && bookerName.firstName) || "",
-      lastName: (typeof bookerName === "object" && bookerName.lastName) || "",
-      timeZone: attendeeTimezone,
-      language: { translate: tAttendees, locale: attendeeLanguage ?? "en" },
-    },
-  ];
-
-  const blacklistedGuestEmails = process.env.BLACKLISTED_GUEST_EMAILS
-    ? process.env.BLACKLISTED_GUEST_EMAILS.split(",")
-    : [];
-
-  const guestEmails = (reqGuests || []).map((email) => extractBaseEmail(email).toLowerCase());
-  const guestUsers = await deps.userRepository.findManyByEmailsWithEmailVerificationSettings({
-    emails: guestEmails,
-  });
-
-  const emailToRequiresVerification = new Map<string, boolean>();
-  for (const user of guestUsers) {
-    const matchedBase = extractBaseEmail(user.matchedEmail ?? user.email).toLowerCase();
-    emailToRequiresVerification.set(matchedBase, user.requiresBookerEmailVerification === true);
-  }
-
-  const guestsRemoved: string[] = [];
-  const guests = (reqGuests || []).reduce((guestArray, guest) => {
-    const baseGuestEmail = extractBaseEmail(guest).toLowerCase();
-
-    if (blacklistedGuestEmails.some((e) => e.toLowerCase() === baseGuestEmail)) {
-      guestsRemoved.push(guest);
-      return guestArray;
-    }
-
-    if (emailToRequiresVerification.get(baseGuestEmail)) {
-      guestsRemoved.push(guest);
-      return guestArray;
-    }
-
-    // If it's a team event, remove the team member from guests
-    if (isTeamEventType && users.some((user) => user.email === guest)) {
-      return guestArray;
-    }
-    guestArray.push({
-      email: guest,
-      name: "",
-      firstName: "",
-      lastName: "",
-      timeZone: attendeeTimezone,
-      language: { translate: tGuests, locale: "en" },
-    });
-    return guestArray;
-  }, [] as Invitee);
-
-  if (guestsRemoved.length > 0) {
-    tracingLogger.info("Removed guests from the booking", guestsRemoved);
-  }
 
   const seed = `${organizerUser.username}:${dayjs(reqBody.start).utc().format()}:${new Date().getTime()}`;
   const uid = translator.fromUUID(uuidv5(seed, uuidv5.URL));
