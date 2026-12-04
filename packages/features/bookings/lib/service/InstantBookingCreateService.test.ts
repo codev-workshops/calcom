@@ -1,18 +1,19 @@
-import { BookingStatus } from "@calcom/prisma/enums";
+import prismock from "../../../../../tests/libs/__mocks__/prisma";
 
 import {
   createBookingScenario,
-  getGoogleCalendarCredential,
-  getOrganizer,
   getScenarioData,
+  getGoogleCalendarCredential,
+  TestData,
+  getOrganizer,
+  mockSuccessfulVideoMeetingCreation,
   mockCalendarToHaveNoBusySlots,
   mockNoTranslations,
-  mockSuccessfulVideoMeetingCreation,
-  TestData,
 } from "@calcom/web/test/utils/bookingScenario/bookingScenario";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import prismock from "../../../../../tests/libs/__mocks__/prisma";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+import { BookingStatus } from "@calcom/prisma/enums";
 
 import { getInstantBookingCreateService } from "../../di/InstantBookingCreateService.container";
 import type { CreateInstantBookingData } from "../dto/types";
