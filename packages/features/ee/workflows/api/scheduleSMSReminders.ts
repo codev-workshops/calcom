@@ -1,252 +1,219 @@
 /* Schedule any workflow reminder that falls within the next 2 hours for SMS */
-import type { NextRequest } from "next/server";
-import { NextResponse } from "next/server";
 
 import dayjs from "@calcom/dayjs";
 import { bulkShortenLinks } from "@calcom/ee/workflows/lib/reminders/utils";
 import { getCalEventResponses } from "@calcom/features/bookings/lib/getCalEventResponses";
-import { BookingSeatRepository } from "@calcom/features/bookings/repositories/BookingSeatRepository";
 import { CreditService } from "@calcom/features/ee/billing/credit-service";
-import { getBookerBaseUrl } from "@calcom/features/ee/organizations/lib/getBookerUrlServer";
-import { isAttendeeAction } from "@calcom/features/ee/workflows/lib/actionHelperFunctions";
 import { scheduleSmsOrFallbackEmail } from "@calcom/features/ee/workflows/lib/reminders/messageDispatcher";
-import { getTranslation } from "@calcom/lib/server/i18n";
 import { getTimeFormatStringFromUserTimeFormat } from "@calcom/lib/timeFormat";
 import prisma from "@calcom/prisma";
 import { WorkflowActions, WorkflowMethods, WorkflowTemplates } from "@calcom/prisma/enums";
 import { bookingMetadataSchema } from "@calcom/prisma/zod-utils";
+import type { NextRequest } from "next/server";
+import { NextResponse } from "next/server";
 
 import { getSenderId } from "../lib/alphanumericSenderIdSupport";
 import type { PartialWorkflowReminder } from "../lib/getWorkflowReminders";
-import { select, getWorkflowRecipientEmail } from "../lib/getWorkflowReminders";
+import { getWorkflowRecipientEmail } from "../lib/getWorkflowReminders";
 import type { VariablesType } from "../lib/reminders/templates/customTemplate";
 import customTemplate from "../lib/reminders/templates/customTemplate";
 import smsReminderTemplate from "../lib/reminders/templates/smsReminderTemplate";
 import { WorkflowOptOutService } from "../lib/service/workflowOptOutService";
+import {
+  findUnscheduledPhoneReminders,
+  getAttendeeEmailFallback,
+  getPhoneReminderRecipient,
+  updateReminderAfterScheduling,
+} from "./lib/phoneReminderHelpers";
+import type { ReminderBooking, ReminderTargetAttendee, ReminderWorkflowStep } from "./lib/reminderCronRunner";
+import { getReminderBookerUrl, getReminderTargetAttendee, runReminderCron } from "./lib/reminderCronRunner";
+
+type SmsReminder = PartialWorkflowReminder & { retryCount: number };
+
+type SmsMessageContext = {
+  targetAttendee: ReminderTargetAttendee;
+  timeZone?: string;
+  locale?: string | null;
+  attendeeName?: string | null;
+  userName: string;
+};
 
 export async function handler(req: NextRequest) {
-  const apiKey = req.headers.get("authorization") || req.nextUrl.searchParams.get("apiKey");
+  return runReminderCron<SmsReminder>(req, {
+    //find all unscheduled SMS reminders
+    fetchReminders: async () =>
+      (await findUnscheduledPhoneReminders(WorkflowMethods.SMS, { retryCount: true })) as SmsReminder[],
+    emptyResponse: () => NextResponse.json({ ok: true }),
+    processReminder: processSmsReminder,
+    successResponse: () => NextResponse.json({ message: "SMS scheduled" }, { status: 200 }),
+  });
+}
 
-  if (process.env.CRON_API_KEY !== apiKey) {
-    return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
+async function processSmsReminder(reminder: SmsReminder) {
+  const { workflowStep, booking } = reminder;
+  if (!workflowStep || !booking) {
+    return;
   }
+  const userId = workflowStep.workflow.userId;
+  const teamId = workflowStep.workflow.teamId;
 
-  //find all unscheduled SMS reminders
-  const unscheduledReminders = (await prisma.workflowReminder.findMany({
+  try {
+    await scheduleSmsReminder(reminder, workflowStep, booking, { userId, teamId });
+  } catch (error) {
+    await incrementRetryCount(reminder);
+    console.log(`Error scheduling SMS with error ${error}`);
+  }
+}
+
+function incrementRetryCount(reminder: SmsReminder) {
+  return prisma.workflowReminder.update({
     where: {
-      method: WorkflowMethods.SMS,
-      scheduled: false,
-      scheduledDate: {
-        gte: new Date(),
-        lte: dayjs().add(2, "hour").toISOString(),
-      },
-      retryCount: {
-        lt: 3, // Don't continue retrying if it's already failed 3 times
-      },
+      id: reminder.id,
     },
-    select: {
-      ...select,
-      retryCount: true,
+    data: {
+      retryCount: reminder.retryCount + 1,
     },
-  })) as (PartialWorkflowReminder & { retryCount: number })[];
+  });
+}
 
-  if (!unscheduledReminders.length) {
-    return NextResponse.json({ ok: true });
+async function scheduleSmsReminder(
+  reminder: SmsReminder,
+  step: ReminderWorkflowStep,
+  booking: ReminderBooking,
+  owner: { userId?: number; teamId?: number }
+) {
+  const targetAttendee = await getReminderTargetAttendee(booking, reminder.seatReferenceId);
+
+  const { sendTo, userName, attendeeName, timeZone } = getPhoneReminderRecipient({
+    step,
+    booking,
+    targetAttendee,
+    numberAction: WorkflowActions.SMS_NUMBER,
+    attendeeAction: WorkflowActions.SMS_ATTENDEE,
+  });
+
+  const senderID = getSenderId(sendTo, step.sender);
+
+  const locale =
+    step.action === WorkflowActions.EMAIL_ATTENDEE || step.action === WorkflowActions.SMS_ATTENDEE
+      ? targetAttendee?.locale
+      : booking.user?.locale;
+
+  const message = await buildSmsMessage(step, booking, {
+    targetAttendee,
+    timeZone,
+    locale,
+    attendeeName,
+    userName,
+  });
+
+  if (!message?.length || !sendTo) {
+    return;
   }
 
-  for (const reminder of unscheduledReminders) {
-    if (!reminder.workflowStep || !reminder.booking) {
-      continue;
-    }
-    const userId = reminder.workflowStep.workflow.userId;
-    const teamId = reminder.workflowStep.workflow.teamId;
+  const smsMessageWithoutOptOut = await WorkflowOptOutService.addOptOutMessage(message, locale || "en");
 
-    try {
-      // For seated events, get the correct attendee based on seatReferenceId
-      let targetAttendee = reminder.booking?.attendees[0];
-      if (reminder.seatReferenceId) {
-        const bookingSeatRepository = new BookingSeatRepository(prisma);
-        const seatAttendeeData = await bookingSeatRepository.getByReferenceUidWithAttendeeDetails(
-          reminder.seatReferenceId
-        );
-        if (seatAttendeeData?.attendee) {
-          targetAttendee = seatAttendeeData.attendee;
-        }
-      }
+  const creditService = new CreditService();
 
-      const sendTo =
-        reminder.workflowStep.action === WorkflowActions.SMS_NUMBER
-          ? reminder.workflowStep.sendTo
-          : targetAttendee?.phoneNumber;
+  const scheduledNotification = await scheduleSmsOrFallbackEmail({
+    twilioData: {
+      phoneNumber: sendTo,
+      body: message,
+      scheduledDate: reminder.scheduledDate,
+      sender: senderID,
+      bodyWithoutOptOut: smsMessageWithoutOptOut,
+      bookingUid: booking.uid,
+      userId: owner.userId,
+      teamId: owner.teamId,
+    },
+    fallbackData: await getAttendeeEmailFallback(step, booking, targetAttendee, locale || "en"),
+    creditCheckFn: creditService.hasAvailableCredits.bind(creditService),
+  });
 
-      const userName =
-        reminder.workflowStep.action === WorkflowActions.SMS_ATTENDEE ? targetAttendee?.name || "" : "";
+  await updateReminderAfterScheduling(reminder.id, scheduledNotification, () =>
+    incrementRetryCount(reminder)
+  );
+}
 
-      const attendeeName =
-        reminder.workflowStep.action === WorkflowActions.SMS_ATTENDEE
-          ? reminder.booking?.user?.name
-          : targetAttendee?.name;
-
-      const timeZone =
-        reminder.workflowStep.action === WorkflowActions.SMS_ATTENDEE
-          ? targetAttendee?.timeZone
-          : reminder.booking?.user?.timeZone;
-
-      const senderID = getSenderId(sendTo, reminder.workflowStep.sender);
-
-      const locale =
-        reminder.workflowStep.action === WorkflowActions.EMAIL_ATTENDEE ||
-        reminder.workflowStep.action === WorkflowActions.SMS_ATTENDEE
-          ? targetAttendee?.locale
-          : reminder.booking?.user?.locale;
-
-      let message: string | null = reminder.workflowStep.reminderBody || null;
-
-      if (reminder.workflowStep.reminderBody) {
-        const { responses } = getCalEventResponses({
-          bookingFields: reminder.booking.eventType?.bookingFields ?? null,
-          booking: reminder.booking,
-        });
-
-        const organizerOrganizationProfile = await prisma.profile.findFirst({
-          where: {
-            userId: reminder.booking.user?.id,
-          },
-        });
-
-        const organizerOrganizationId = organizerOrganizationProfile?.organizationId;
-
-        const bookerUrl = await getBookerBaseUrl(
-          reminder.booking.eventType?.team?.parentId ?? organizerOrganizationId ?? null
-        );
-
-        const recipientEmail = getWorkflowRecipientEmail({
-          action: reminder.workflowStep.action || WorkflowActions.SMS_NUMBER,
-          attendeeEmail: targetAttendee?.email,
-          organizerEmail: reminder.booking.user?.email,
-        });
-
-        const urls = {
-          meetingUrl: bookingMetadataSchema.parse(reminder.booking?.metadata || {})?.videoCallUrl || "",
-          cancelLink: `${bookerUrl}/booking/${reminder.booking.uid}?cancel=true${
-            recipientEmail ? `&cancelledBy=${recipientEmail}` : ""
-          }`,
-          rescheduleLink: `${bookerUrl}/reschedule/${reminder.booking.uid}${
-            recipientEmail ? `?rescheduledBy=${recipientEmail}` : ""
-          }`,
-        };
-
-        const [{ shortLink: meetingUrl }, { shortLink: cancelLink }, { shortLink: rescheduleLink }] =
-          await bulkShortenLinks([urls.meetingUrl, urls.cancelLink, urls.rescheduleLink]);
-
-        const variables: VariablesType = {
-          eventName: reminder.booking?.eventType?.title,
-          organizerName: reminder.booking?.user?.name || "",
-          attendeeName: targetAttendee?.name,
-          attendeeEmail: targetAttendee?.email,
-          eventDate: dayjs(reminder.booking?.startTime).tz(timeZone),
-          eventEndTime: dayjs(reminder.booking?.endTime).tz(timeZone),
-          timeZone: timeZone,
-          location: reminder.booking?.location || "",
-          additionalNotes: reminder.booking?.description,
-          responses: responses,
-          meetingUrl,
-          cancelLink,
-          rescheduleLink,
-          attendeeTimezone: targetAttendee?.timeZone,
-          eventTimeInAttendeeTimezone: dayjs(reminder.booking.startTime).tz(targetAttendee?.timeZone),
-          eventEndTimeInAttendeeTimezone: dayjs(reminder.booking?.endTime).tz(targetAttendee?.timeZone),
-        };
-        const customMessage = customTemplate(
-          reminder.workflowStep.reminderBody || "",
-          variables,
-          locale || "en",
-          getTimeFormatStringFromUserTimeFormat(reminder.booking.user?.timeFormat)
-        );
-        message = customMessage.text;
-      } else if (reminder.workflowStep.template === WorkflowTemplates.REMINDER) {
-        message = smsReminderTemplate(
-          false,
-          reminder.booking.user?.locale || "en",
-          reminder.workflowStep.action,
-          getTimeFormatStringFromUserTimeFormat(reminder.booking.user?.timeFormat),
-          reminder.booking?.startTime.toISOString() || "",
-          reminder.booking?.eventType?.title || "",
-          timeZone || "",
-          attendeeName || "",
-          userName
-        );
-      }
-
-      if (message?.length && message?.length > 0 && sendTo) {
-        const smsMessageWithoutOptOut = await WorkflowOptOutService.addOptOutMessage(message, locale || "en");
-
-        const creditService = new CreditService();
-
-        const scheduledNotification = await scheduleSmsOrFallbackEmail({
-          twilioData: {
-            phoneNumber: sendTo,
-            body: message,
-            scheduledDate: reminder.scheduledDate,
-            sender: senderID,
-            bodyWithoutOptOut: smsMessageWithoutOptOut,
-            bookingUid: reminder.booking.uid,
-            userId,
-            teamId,
-          },
-          fallbackData:
-            reminder.workflowStep.action && isAttendeeAction(reminder.workflowStep.action)
-              ? {
-                  email: targetAttendee?.email,
-                  t: await getTranslation(locale || "en", "common"),
-                  replyTo: reminder.booking?.user?.email ?? "",
-                  workflowStepId: reminder.workflowStep.id,
-                }
-              : undefined,
-          creditCheckFn: creditService.hasAvailableCredits.bind(creditService),
-        });
-
-        if (scheduledNotification) {
-          if (scheduledNotification.sid) {
-            await prisma.workflowReminder.update({
-              where: {
-                id: reminder.id,
-              },
-              data: {
-                scheduled: true,
-                referenceId: scheduledNotification.sid,
-              },
-            });
-          } else if (scheduledNotification.emailReminderId) {
-            await prisma.workflowReminder.delete({
-              where: {
-                id: reminder.id,
-              },
-            });
-          }
-        } else {
-          await prisma.workflowReminder.update({
-            where: {
-              id: reminder.id,
-            },
-            data: {
-              retryCount: reminder.retryCount + 1,
-            },
-          });
-        }
-      }
-    } catch (error) {
-      await prisma.workflowReminder.update({
-        where: {
-          id: reminder.id,
-        },
-        data: {
-          retryCount: reminder.retryCount + 1,
-        },
-      });
-      console.log(`Error scheduling SMS with error ${error}`);
-    }
+async function buildSmsMessage(
+  step: ReminderWorkflowStep,
+  booking: ReminderBooking,
+  context: SmsMessageContext
+): Promise<string | null> {
+  if (step.reminderBody) {
+    return buildCustomSmsMessage(step.reminderBody, step, booking, context);
   }
+  if (step.template === WorkflowTemplates.REMINDER) {
+    return smsReminderTemplate(
+      false,
+      booking.user?.locale || "en",
+      step.action,
+      getTimeFormatStringFromUserTimeFormat(booking.user?.timeFormat),
+      booking.startTime.toISOString() || "",
+      booking.eventType?.title || "",
+      context.timeZone || "",
+      context.attendeeName || "",
+      context.userName
+    );
+  }
+  return null;
+}
 
-  return NextResponse.json({ message: "SMS scheduled" }, { status: 200 });
+async function buildCustomSmsMessage(
+  reminderBody: string,
+  step: ReminderWorkflowStep,
+  booking: ReminderBooking,
+  { targetAttendee, timeZone, locale }: SmsMessageContext
+) {
+  const { responses } = getCalEventResponses({
+    bookingFields: booking.eventType?.bookingFields ?? null,
+    booking,
+  });
+
+  const bookerUrl = await getReminderBookerUrl(booking);
+
+  const recipientEmail = getWorkflowRecipientEmail({
+    action: step.action || WorkflowActions.SMS_NUMBER,
+    attendeeEmail: targetAttendee?.email,
+    organizerEmail: booking.user?.email,
+  });
+
+  const urls = {
+    meetingUrl: bookingMetadataSchema.parse(booking.metadata || {})?.videoCallUrl || "",
+    cancelLink: `${bookerUrl}/booking/${booking.uid}?cancel=true${
+      recipientEmail ? `&cancelledBy=${recipientEmail}` : ""
+    }`,
+    rescheduleLink: `${bookerUrl}/reschedule/${booking.uid}${
+      recipientEmail ? `?rescheduledBy=${recipientEmail}` : ""
+    }`,
+  };
+
+  const [{ shortLink: meetingUrl }, { shortLink: cancelLink }, { shortLink: rescheduleLink }] =
+    await bulkShortenLinks([urls.meetingUrl, urls.cancelLink, urls.rescheduleLink]);
+
+  const variables: VariablesType = {
+    eventName: booking.eventType?.title,
+    organizerName: booking.user?.name || "",
+    attendeeName: targetAttendee?.name,
+    attendeeEmail: targetAttendee?.email,
+    eventDate: dayjs(booking.startTime).tz(timeZone),
+    eventEndTime: dayjs(booking.endTime).tz(timeZone),
+    timeZone: timeZone,
+    location: booking.location || "",
+    additionalNotes: booking.description,
+    responses: responses,
+    meetingUrl,
+    cancelLink,
+    rescheduleLink,
+    attendeeTimezone: targetAttendee?.timeZone,
+    eventTimeInAttendeeTimezone: dayjs(booking.startTime).tz(targetAttendee?.timeZone),
+    eventEndTimeInAttendeeTimezone: dayjs(booking.endTime).tz(targetAttendee?.timeZone),
+  };
+  const customMessage = customTemplate(
+    reminderBody,
+    variables,
+    locale || "en",
+    getTimeFormatStringFromUserTimeFormat(booking.user?.timeFormat)
+  );
+  return customMessage.text;
 }
