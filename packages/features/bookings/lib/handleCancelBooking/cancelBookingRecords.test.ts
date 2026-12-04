@@ -73,6 +73,12 @@ describe("cancelBookingRecords", () => {
   const statusOf = async (uid: string) =>
     (await prismock.booking.findUniqueOrThrow({ where: { uid }, select: { status: true } })).status;
 
+  const findFixture = (uid: string) =>
+    prismock.booking.findUniqueOrThrow({
+      where: { uid },
+      select: { uid: true, startTime: true, recurringEventId: true },
+    });
+
   const toBookingToCancel = (booking: { uid: string; startTime: Date; recurringEventId: string | null }) =>
     ({
       ...booking,
@@ -88,7 +94,7 @@ describe("cancelBookingRecords", () => {
   });
 
   it("cancels every remaining occurrence of the series when allRemainingBookings is set", async () => {
-    const next = await prismock.booking.findUniqueOrThrow({ where: { uid: "next" } });
+    const next = await findFixture("next");
     const result = await cancelBookingRecords({
       booking: toBookingToCancel(next),
       evt,
@@ -106,7 +112,7 @@ describe("cancelBookingRecords", () => {
   });
 
   it("cancels only the selected and later occurrences when cancelSubsequentBookings is set", async () => {
-    const later = await prismock.booking.findUniqueOrThrow({ where: { uid: "later" } });
+    const later = await findFixture("later");
     const result = await cancelBookingRecords({
       booking: toBookingToCancel(later),
       evt,
@@ -121,7 +127,7 @@ describe("cancelBookingRecords", () => {
   });
 
   it("cancels only the given booking and refunds ON_BOOKING payments otherwise", async () => {
-    const next = await prismock.booking.findUniqueOrThrow({ where: { uid: "next" } });
+    const next = await findFixture("next");
     const booking = {
       ...toBookingToCancel(next),
       payment: [{ paymentOption: "ON_BOOKING" }],
