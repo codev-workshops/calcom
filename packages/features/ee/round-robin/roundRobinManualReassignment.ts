@@ -1,18 +1,4 @@
-import { cloneDeep } from "lodash";
-
-import { enrichUserWithDelegationCredentialsIncludeServiceAccountKey } from "@calcom/app-store/delegationCredential";
-import { eventTypeAppMetadataOptionalSchema } from "@calcom/app-store/zod-utils";
-import dayjs from "@calcom/dayjs";
-import {
-  sendReassignedEmailsAndSMS,
-  sendReassignedScheduledEmailsAndSMS,
-  sendReassignedUpdatedEmailsAndSMS,
-} from "@calcom/emails/email-manager";
-import EventManager from "@calcom/features/bookings/lib/EventManager";
-import { getAllCredentialsIncludeServiceAccountKey } from "@calcom/features/bookings/lib/getAllCredentialsForUsersOnEvent/getAllCredentials";
-import { getBookingResponsesPartialSchema } from "@calcom/features/bookings/lib/getBookingResponsesSchema";
-import { getCalEventResponses } from "@calcom/features/bookings/lib/getCalEventResponses";
-import { getEventTypesFromDB } from "@calcom/features/bookings/lib/handleNewBooking/getEventTypesFromDB";
+import type { getEventTypesFromDB } from "@calcom/features/bookings/lib/handleNewBooking/getEventTypesFromDB";
 import { CreditService } from "@calcom/features/ee/billing/credit-service";
 import { getBookerBaseUrl } from "@calcom/features/ee/organizations/lib/getBookerUrlServer";
 import AssignmentReasonRecorder, {
@@ -20,32 +6,165 @@ import AssignmentReasonRecorder, {
 } from "@calcom/features/ee/round-robin/assignmentReason/AssignmentReasonRecorder";
 import { BookingLocationService } from "@calcom/features/ee/round-robin/lib/bookingLocationService";
 import {
-  scheduleEmailReminder,
   deleteScheduledEmailReminder,
+  scheduleEmailReminder,
 } from "@calcom/features/ee/workflows/lib/reminders/emailReminderManager";
 import { scheduleWorkflowReminders } from "@calcom/features/ee/workflows/lib/reminders/reminderScheduler";
-import { getEventName } from "@calcom/features/eventtypes/lib/eventNaming";
 import { getVideoCallUrlFromCalEvent } from "@calcom/lib/CalEventParser";
 import { SENDER_NAME } from "@calcom/lib/constants";
-import { IdempotencyKeyService } from "@calcom/lib/idempotencyKey/idempotencyKeyService";
-import { isPrismaObjOrUndefined } from "@calcom/lib/isPrismaObj";
 import logger from "@calcom/lib/logger";
 import { getTranslation } from "@calcom/lib/server/i18n";
-import { getTimeFormatStringFromUserTimeFormat } from "@calcom/lib/timeFormat";
 import { prisma } from "@calcom/prisma";
 import { WorkflowActions, WorkflowMethods, WorkflowTriggerEvents } from "@calcom/prisma/enums";
-import type { EventTypeMetadata, PlatformClientParams } from "@calcom/prisma/zod-utils";
+import type { PlatformClientParams } from "@calcom/prisma/zod-utils";
 import type { CalendarEvent } from "@calcom/types/Calendar";
-
-import { handleRescheduleEventManager } from "./handleRescheduleEventManager";
+import type { TFunction } from "i18next";
+import { cloneDeep } from "lodash";
+import type { ReassignmentBooking, ReassignmentEventType, ReassignmentHost } from "./lib/reassignmentCore";
+import {
+  buildEventOrganizer,
+  buildReassignedBookingTitle,
+  findPreviousRRHost,
+  getHostsOrFallbackUsers,
+  getReassignableEventType,
+  rescheduleReassignedEvent,
+  sendAttendeeUpdateEmails,
+  sendHostReassignmentEmails,
+  updateBookingOrganizer,
+  updateHostAttendee,
+} from "./lib/reassignmentCore";
 import type { BookingSelectResult } from "./utils/bookingSelect";
 import { bookingSelect } from "./utils/bookingSelect";
-import { getDestinationCalendar } from "./utils/getDestinationCalendar";
 import { getTeamMembers } from "./utils/getTeamMembers";
 
 enum ErrorCode {
   InvalidRoundRobinHost = "invalid_round_robin_host",
   UserIsFixed = "user_is_round_robin_fixed",
+}
+
+type Logger = typeof logger;
+
+async function getBookingWithUser(bookingId: number, log: Logger) {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: bookingSelect,
+  });
+
+  if (!booking || !booking.user) {
+    log.error(`Booking ${bookingId} not found or has no associated user`);
+    throw new Error("Booking not found or has no associated user");
+  }
+
+  return { ...booking, user: booking.user };
+}
+
+function resolveNewUserHost({
+  booking,
+  eventTypeHosts,
+  newUserId,
+}: {
+  booking: ReassignmentBooking;
+  eventTypeHosts: ReassignmentHost[];
+  newUserId: number;
+}) {
+  const fixedHost = eventTypeHosts.find((host) => host.isFixed);
+  const currentRRHost = booking.attendees.find((attendee) =>
+    eventTypeHosts.some((host) => !host.isFixed && host.user.email === attendee.email)
+  );
+  const newUserHost = eventTypeHosts.find((host) => host.user.id === newUserId);
+
+  if (!newUserHost) {
+    throw new Error(ErrorCode.InvalidRoundRobinHost);
+  }
+
+  if (newUserHost.isFixed) {
+    throw new Error(ErrorCode.UserIsFixed);
+  }
+
+  const hasOrganizerChanged = !fixedHost && booking.userId !== newUserId;
+  return { newUser: newUserHost.user, currentRRHost, hasOrganizerChanged };
+}
+
+function getExistingConferenceCredentialId(bookingLocation: string | null, eventType: ReassignmentEventType) {
+  if (!bookingLocation) return null;
+  // When organizer hasn't changed, still extract conferenceCredentialId from event type locations
+  const { conferenceCredentialId } = BookingLocationService.getLocationDetailsFromType({
+    locationType: bookingLocation,
+    eventTypeLocations: eventType.locations || [],
+  });
+  return conferenceCredentialId || null;
+}
+
+async function reassignBookingRecord({
+  bookingId,
+  booking,
+  eventType,
+  hasOrganizerChanged,
+  newUser,
+  newUserT,
+  currentRRHost,
+  teamMembers,
+  reassignReason,
+  reassignedById,
+}: {
+  bookingId: number;
+  booking: ReassignmentBooking;
+  eventType: ReassignmentEventType;
+  hasOrganizerChanged: boolean;
+  newUser: ReassignmentHost["user"];
+  newUserT: TFunction;
+  currentRRHost?: { id: number };
+  teamMembers: unknown[];
+  reassignReason?: string;
+  reassignedById: number;
+}) {
+  if (!hasOrganizerChanged) {
+    if (currentRRHost) {
+      // Update the round-robin host attendee
+      await updateHostAttendee(currentRRHost.id, newUser);
+    }
+    const bookingLocation = booking.location;
+    const conferenceCredentialId = getExistingConferenceCredentialId(bookingLocation, eventType);
+    return { booking, bookingLocation, conferenceCredentialId };
+  }
+
+  // Determine the location for the new host
+  const locationResult = BookingLocationService.getLocationForHost({
+    hostMetadata: newUser.metadata,
+    eventTypeLocations: eventType.locations,
+    isManagedEventType: !!eventType.parentId,
+    isTeamEventType: !!eventType.teamId,
+  });
+  const bookingLocation = locationResult.bookingLocation;
+  const conferenceCredentialId = locationResult.requiresActualLink
+    ? locationResult.conferenceCredentialId
+    : null;
+
+  const title = await buildReassignedBookingTitle({
+    eventType,
+    booking,
+    teamMembers,
+    hostName: newUser.name,
+    bookingLocation,
+    t: newUserT,
+  });
+  const updatedBooking = await updateBookingOrganizer({
+    bookingId,
+    booking,
+    newHost: newUser,
+    title,
+    reassignedById,
+    extraData: { reassignReason },
+  });
+
+  await AssignmentReasonRecorder.roundRobinReassignment({
+    bookingId,
+    reassignReason,
+    reassignById: reassignedById,
+    reassignmentType: RRReassignmentType.MANUAL,
+  });
+
+  return { booking: updatedBooking, bookingLocation, conferenceCredentialId };
 }
 
 export const roundRobinManualReassignment = async ({
@@ -71,391 +190,91 @@ export const roundRobinManualReassignment = async ({
 
   roundRobinReassignLogger.info(`User ${reassignedById} initiating manual reassignment to user ${newUserId}`);
 
-  let booking = await prisma.booking.findUnique({
-    where: { id: bookingId },
-    select: bookingSelect,
+  const originalBooking = await getBookingWithUser(bookingId, roundRobinReassignLogger);
+  const eventType = await getReassignableEventType({
+    bookingId,
+    eventTypeId: originalBooking.eventTypeId,
+    log: roundRobinReassignLogger,
+  });
+  const eventTypeHosts = getHostsOrFallbackUsers(eventType);
+  const { newUser, currentRRHost, hasOrganizerChanged } = resolveNewUserHost({
+    booking: originalBooking,
+    eventTypeHosts,
+    newUserId,
   });
 
-  if (!booking || !booking.user) {
-    roundRobinReassignLogger.error(`Booking ${bookingId} not found or has no associated user`);
-    throw new Error("Booking not found or has no associated user");
-  }
-
-  const eventTypeId = booking.eventTypeId;
-  if (!eventTypeId) {
-    roundRobinReassignLogger.error(`Booking ${bookingId} does not have an event type id`);
-    throw new Error("Event type not found");
-  }
-
-  const eventType = await getEventTypesFromDB(eventTypeId);
-  if (!eventType) {
-    roundRobinReassignLogger.error(`Event type ${eventTypeId} not found`);
-    throw new Error("Event type not found");
-  }
-
-  if (eventType.hostGroups && eventType.hostGroups.length > 1) {
-    roundRobinReassignLogger.error(
-      `Event type ${eventTypeId} has more than one round robin group, reassignment is not allowed`
-    );
-    throw new Error("Reassignment not allowed with more than one round robin group");
-  }
-
-  const eventTypeHosts = eventType.hosts.length
-    ? eventType.hosts
-    : eventType.users.map((user) => ({
-        user,
-        isFixed: false,
-        priority: 2,
-        weight: 100,
-        schedule: null,
-        createdAt: new Date(0), // use earliest possible date as fallback
-        groupId: null,
-      }));
-
-  const fixedHost = eventTypeHosts.find((host) => host.isFixed);
-  const currentRRHost = booking.attendees.find((attendee) =>
-    eventTypeHosts.some((host) => !host.isFixed && host.user.email === attendee.email)
-  );
-  const newUserHost = eventTypeHosts.find((host) => host.user.id === newUserId);
-
-  if (!newUserHost) {
-    throw new Error(ErrorCode.InvalidRoundRobinHost);
-  }
-
-  if (newUserHost.isFixed) {
-    throw new Error(ErrorCode.UserIsFixed);
-  }
-
-  const originalOrganizer = booking.user;
-  const hasOrganizerChanged = !fixedHost && booking.userId !== newUserId;
-  const newUser = newUserHost.user;
+  const originalOrganizer = originalBooking.user;
   const newUserT = await getTranslation(newUser.locale || "en", "common");
   const originalOrganizerT = await getTranslation(originalOrganizer.locale || "en", "common");
 
-  const roundRobinHosts = eventType.hosts.filter((host) => !host.isFixed);
-
-  const attendeeEmailsSet = new Set(booking.attendees.map((attendee) => attendee.email));
-
-  // Find the current round robin host assigned
-  const previousRRHost = (() => {
-    for (const host of roundRobinHosts) {
-      if (host.user.id === booking.userId) {
-        return host.user;
-      }
-      if (attendeeEmailsSet.has(host.user.email)) {
-        return host.user;
-      }
-    }
-  })();
-
+  const previousRRHost = findPreviousRRHost(eventType.hosts, originalBooking);
   const previousRRHostT = await getTranslation(previousRRHost?.locale || "en", "common");
-  let bookingLocation = booking.location;
-  let conferenceCredentialId: number | null = null;
 
-  const organizer = hasOrganizerChanged ? newUser : booking.user ?? newUser;
+  const organizer = hasOrganizerChanged ? newUser : (originalBooking.user ?? newUser);
 
   const teamMembers = await getTeamMembers({
     eventTypeHosts,
-    attendees: booking.attendees,
+    attendees: originalBooking.attendees,
     organizer,
     previousHost: previousRRHost || null,
     reassignedHost: newUser,
   });
 
-  if (hasOrganizerChanged) {
-    const bookingResponses = booking.responses;
-    const responseSchema = getBookingResponsesPartialSchema({
-      bookingFields: eventType.bookingFields,
-      view: "reschedule",
-    });
-    const responseSafeParse = await responseSchema.safeParseAsync(bookingResponses);
-    const responses = responseSafeParse.success ? responseSafeParse.data : undefined;
-
-    // Determine the location for the new host
-    const isManagedEventType = !!eventType.parentId;
-    const isTeamEventType = !!eventType.teamId;
-
-    const locationResult = BookingLocationService.getLocationForHost({
-      hostMetadata: newUser.metadata,
-      eventTypeLocations: eventType.locations,
-      isManagedEventType,
-      isTeamEventType,
-    });
-
-    bookingLocation = locationResult.bookingLocation;
-    if (locationResult.requiresActualLink) {
-      conferenceCredentialId = locationResult.conferenceCredentialId;
-    }
-
-    const newBookingTitle = getEventName({
-      attendeeName: responses?.name || "Nameless",
-      eventType: eventType.title,
-      eventName: eventType.eventName,
-      // we send on behalf of team if >1 round robin attendee | collective
-      teamName: teamMembers.length > 1 ? eventType.team?.name : null,
-      host: newUser.name || "Nameless",
-      location: bookingLocation || "integrations:daily",
-      bookingFields: { ...responses },
-      eventDuration: dayjs(booking.endTime).diff(booking.startTime, "minutes"),
-      t: newUserT,
-    });
-
-    booking = await prisma.booking.update({
-      where: { id: bookingId },
-      data: {
-        userId: newUserId,
-        title: newBookingTitle,
-        userPrimaryEmail: newUser.email,
-        reassignReason,
-        reassignById: reassignedById,
-        idempotencyKey: IdempotencyKeyService.generate({
-          startTime: booking.startTime,
-          endTime: booking.endTime,
-          userId: newUser.id,
-          reassignedById,
-        }),
-      },
-      select: bookingSelect,
-    });
-
-    await AssignmentReasonRecorder.roundRobinReassignment({
-      bookingId,
-      reassignReason,
-      reassignById: reassignedById,
-      reassignmentType: RRReassignmentType.MANUAL,
-    });
-  } else if (currentRRHost) {
-    // Update the round-robin host attendee
-    await prisma.attendee.update({
-      where: { id: currentRRHost.id },
-      data: {
-        name: newUser.name || "",
-        email: newUser.email,
-        timeZone: newUser.timeZone,
-        locale: newUser.locale,
-      },
-    });
-  }
-
-  // When organizer hasn't changed, still extract conferenceCredentialId from event type locations
-  if (!hasOrganizerChanged && bookingLocation) {
-    const { conferenceCredentialId: extractedCredentialId } =
-      BookingLocationService.getLocationDetailsFromType({
-        locationType: bookingLocation,
-        eventTypeLocations: eventType.locations || [],
-      });
-    if (extractedCredentialId) {
-      conferenceCredentialId = extractedCredentialId;
-    }
-  }
-
-  const destinationCalendar = await getDestinationCalendar({
+  const { booking, bookingLocation, conferenceCredentialId } = await reassignBookingRecord({
+    bookingId,
+    booking: originalBooking,
     eventType,
-    booking,
-    newUserId,
     hasOrganizerChanged,
+    newUser,
+    newUserT,
+    currentRRHost,
+    teamMembers,
+    reassignReason,
+    reassignedById,
   });
 
   const organizerT = await getTranslation(organizer?.locale || "en", "common");
 
-  const attendeePromises = [];
-  for (const attendee of booking.attendees) {
-    if (
-      attendee.email === newUser.email ||
-      attendee.email === previousRRHost?.email ||
-      teamMembers.some((member) => member.email === attendee.email)
-    ) {
-      continue;
-    }
-
-    attendeePromises.push(
-      getTranslation(attendee.locale ?? "en", "common").then((tAttendee) => ({
-        email: attendee.email,
-        name: attendee.name,
-        timeZone: attendee.timeZone,
-        language: { translate: tAttendee, locale: attendee.locale ?? "en" },
-        phoneNumber: attendee.phoneNumber || undefined,
-      }))
-    );
-  }
-
-  const attendeeList = await Promise.all(attendeePromises);
-
-  const evt: CalendarEvent = {
-    type: eventType.slug,
-    title: booking.title,
-    description: eventType.description,
-    startTime: dayjs(booking.startTime).utc().format(),
-    endTime: dayjs(booking.endTime).utc().format(),
-    organizer: {
-      email: organizer.email,
-      name: organizer.name || "",
-      timeZone: organizer.timeZone,
-      language: { translate: organizerT, locale: organizer.locale || "en" },
-    },
-    attendees: attendeeList,
-    uid: booking.uid,
-    iCalUID: booking.iCalUID,
-    destinationCalendar,
-    team: {
-      members: teamMembers,
-      name: eventType.team?.name || "",
-      id: eventType.team?.id || 0,
-    },
-    schedulingType: eventType.schedulingType,
-    hideOrganizerEmail: eventType.hideOrganizerEmail,
-    customInputs: isPrismaObjOrUndefined(booking.customInputs),
-    ...getCalEventResponses({
-      bookingFields: eventType.bookingFields ?? null,
-      booking,
-    }),
-    customReplyToEmail: eventType?.customReplyToEmail,
-    location: bookingLocation,
-    ...(platformClientParams ? platformClientParams : {}),
-    conferenceCredentialId: conferenceCredentialId ?? undefined,
-    organizationId: orgId,
-  };
-
-  if (hasOrganizerChanged) {
-    // location might changed and will be new created in eventManager.create (organizer default location)
-    evt.videoCallData = undefined;
-    // To prevent "The requested identifier already exists" error while updating event, we need to remove iCalUID
-    evt.iCalUID = undefined;
-  }
-
-  const credentials = await prisma.credential.findMany({
-    where: { userId: newUser.id },
-    include: { user: { select: { email: true } } },
-  });
-
-  const newUserWithCredentials = await enrichUserWithDelegationCredentialsIncludeServiceAccountKey({
-    user: { ...newUser, credentials },
-  });
-
-  const previousHostDestinationCalendar = hasOrganizerChanged
-    ? await prisma.destinationCalendar.findFirst({
-        where: { userId: originalOrganizer.id },
-      })
-    : null;
-
-  const apps = eventTypeAppMetadataOptionalSchema.parse(eventType?.metadata?.apps);
-
-  // remove the event and meeting using the old host's credentials
-  if (hasOrganizerChanged && originalOrganizer.id !== newUser.id) {
-    const previousHostCredentials = await getAllCredentialsIncludeServiceAccountKey(
-      originalOrganizer,
-      eventType
-    );
-
-    const originalHostEventManager = new EventManager(
-      { ...originalOrganizer, credentials: previousHostCredentials },
-      apps
-    );
-
-    const deletionEvent: CalendarEvent = {
-      ...evt,
-      organizer: {
-        id: originalOrganizer.id,
-        name: originalOrganizer.name || "",
-        email: originalOrganizer.email,
-        username: originalOrganizer.username || undefined,
-        timeZone: originalOrganizer.timeZone,
-        language: { translate: originalOrganizerT, locale: originalOrganizer.locale ?? "en" },
-        timeFormat: getTimeFormatStringFromUserTimeFormat(originalOrganizer.timeFormat),
-      },
-      destinationCalendar: previousHostDestinationCalendar ? [previousHostDestinationCalendar] : [],
-      title: booking.title,
-    };
-
-    await originalHostEventManager.deleteEventsAndMeetings({
-      event: deletionEvent,
-      bookingReferences: booking.references,
-    });
-  }
-
-  const { evtWithAdditionalInfo } = await handleRescheduleEventManager({
-    evt,
-    rescheduleUid: booking.uid,
-    newBookingId: undefined,
-    changedOrganizer: hasOrganizerChanged,
-    previousHostDestinationCalendar: previousHostDestinationCalendar ? [previousHostDestinationCalendar] : [],
-    initParams: {
-      user: newUserWithCredentials,
-      eventType,
-    },
+  const { evt, evtWithAdditionalInfo, evtWithoutCancellationReason } = await rescheduleReassignedEvent({
     bookingId,
+    booking,
+    eventType,
+    originalOrganizer,
+    newHost: newUser,
+    credentialsUser: newUser,
+    hasOrganizerChanged,
+    previousHostEmail: previousRRHost?.email,
+    teamMembers,
+    organizer: buildEventOrganizer(organizer, organizerT),
     bookingLocation,
-    bookingICalUID: booking.iCalUID,
-    bookingMetadata: booking.metadata,
+    platformClientParams,
+    orgId,
+    extraFields: { conferenceCredentialId: conferenceCredentialId ?? undefined },
   });
 
-  const { cancellationReason: _cancellationReason, ...evtWithoutCancellationReason } = evtWithAdditionalInfo;
-
-  // Send emails
-  if (emailsEnabled) {
-    await sendReassignedScheduledEmailsAndSMS({
-      calEvent: evtWithoutCancellationReason,
-      members: [
-        {
-          ...newUser,
-          name: newUser.name || "",
-          username: newUser.username || "",
-          timeFormat: getTimeFormatStringFromUserTimeFormat(newUser.timeFormat),
-          language: { translate: newUserT, locale: newUser.locale || "en" },
-        },
-      ],
-      reassigned: {
-        name: newUser.name,
-        email: newUser.email,
-        reason: reassignReason,
-        byUser: originalOrganizer.name || undefined,
-      },
-    });
-  }
-
-  // Send cancellation email to previous RR host
-  const cancelledEvt = cloneDeep(evtWithAdditionalInfo);
-  cancelledEvt.organizer = {
-    email: originalOrganizer.email,
-    name: originalOrganizer.name || "",
-    timeZone: originalOrganizer.timeZone,
-    language: { translate: originalOrganizerT, locale: originalOrganizer.locale || "en" },
-  };
-
-  if (previousRRHost && emailsEnabled) {
-    await sendReassignedEmailsAndSMS({
-      calEvent: cancelledEvt,
-      members: [
-        {
-          ...previousRRHost,
-          name: previousRRHost.name || "",
-          username: previousRRHost.username || "",
-          timeFormat: getTimeFormatStringFromUserTimeFormat(previousRRHost.timeFormat),
-          language: { translate: previousRRHostT, locale: previousRRHost.locale || "en" },
-        },
-      ],
-      reassignedTo: { name: newUser.name, email: newUser.email },
-      eventTypeMetadata: eventType?.metadata as EventTypeMetadata,
-    });
-  }
+  await sendHostReassignmentEmails({
+    emailsEnabled,
+    calEvent: evtWithoutCancellationReason,
+    eventType,
+    newHost: newUser,
+    newHostT: newUserT,
+    reassignedExtras: { reason: reassignReason },
+    reassignedByName: originalOrganizer.name,
+    previousHost: previousRRHost,
+    previousHostT: previousRRHostT,
+    // Send cancellation email to previous RR host
+    buildPreviousHostEvent: () => {
+      const cancelledEvt = cloneDeep(evtWithAdditionalInfo);
+      cancelledEvt.organizer = buildEventOrganizer(originalOrganizer, originalOrganizerT);
+      return cancelledEvt;
+    },
+  });
 
   if (hasOrganizerChanged) {
-    if (emailsEnabled && dayjs(evt.startTime).isAfter(dayjs())) {
-      // send email with event updates to attendees
-      await sendReassignedUpdatedEmailsAndSMS({
-        calEvent: evtWithoutCancellationReason,
-        eventTypeMetadata: eventType?.metadata as EventTypeMetadata,
-      });
-    }
-
+    const calEvent = evtWithoutCancellationReason;
+    await sendAttendeeUpdateEmails({ emailsEnabled, startTime: evt.startTime, calEvent, eventType });
     // Handle changing workflows with organizer
-    await handleWorkflowsUpdate({
-      booking,
-      newUser,
-      evt: evtWithAdditionalInfo,
-      eventType,
-      orgId,
-    });
+    await handleWorkflowsUpdate({ booking, newUser, evt: evtWithAdditionalInfo, eventType, orgId });
   }
 
   return booking;
