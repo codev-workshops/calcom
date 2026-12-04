@@ -253,6 +253,7 @@ describe("reassignmentCore", () => {
         team: { members: [], name: "Team", id: 5 },
       });
       expect(evt).not.toHaveProperty("conferenceCredentialId");
+      expect(evt).not.toHaveProperty("videoCallData");
     });
 
     it("clears iCalUID and video call data when the organizer changed and applies extra fields", () => {
@@ -261,8 +262,8 @@ describe("reassignmentCore", () => {
         hasOrganizerChanged: true,
         extraFields: { conferenceCredentialId: 3 },
       });
-      expect(evt.iCalUID).toBeUndefined();
-      expect(evt.videoCallData).toBeUndefined();
+      expect(evt).toHaveProperty("iCalUID", undefined);
+      expect(evt).toHaveProperty("videoCallData", undefined);
       expect(evt.conferenceCredentialId).toBe(3);
     });
   });
