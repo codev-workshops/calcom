@@ -106,7 +106,12 @@ import { emitBookingAuditEvent } from "./regularBooking/emitBookingAuditEvent";
 import { findExistingAttendeeBookingResponse } from "./regularBooking/findExistingAttendeeBooking";
 import { handleBookingPayment } from "./regularBooking/handleBookingPayment";
 import { resolveOrganizerUser } from "./regularBooking/hostSelectionHelpers";
-import { type AssignmentReason, type CreatedBooking, persistBooking } from "./regularBooking/persistBooking";
+import {
+  type AssignmentReason,
+  type CreatedBooking,
+  persistBooking,
+  rethrowBookingSaveError,
+} from "./regularBooking/persistBooking";
 import {
   buildBookingAttendees,
   getAttendeeLocaleOnReschedule,
@@ -1272,23 +1277,27 @@ async function handler(
       logger: tracingLogger,
     }));
   } else {
-    const { booking: dryRunBooking, troubleshooterData: _troubleshooterData } = buildDryRunBooking({
-      eventTypeId,
-      organizerUser,
-      eventName,
-      startTime: reqBody.start,
-      endTime: reqBody.end,
-      contactOwnerFromReq,
-      contactOwnerEmail,
-      allHostUsers: users,
-      isManagedEventType,
-    });
+    try {
+      const { booking: dryRunBooking, troubleshooterData: _troubleshooterData } = buildDryRunBooking({
+        eventTypeId,
+        organizerUser,
+        eventName,
+        startTime: reqBody.start,
+        endTime: reqBody.end,
+        contactOwnerFromReq,
+        contactOwnerEmail,
+        allHostUsers: users,
+        isManagedEventType,
+      });
 
-    booking = dryRunBooking;
-    troubleshooterData = {
-      ...troubleshooterData,
-      ..._troubleshooterData,
-    };
+      booking = dryRunBooking;
+      troubleshooterData = {
+        ...troubleshooterData,
+        ..._troubleshooterData,
+      };
+    } catch (_err) {
+      rethrowBookingSaveError(_err, eventTypeId, tracingLogger);
+    }
   }
 
   const calendarSync = await syncBookingCalendarEvents({

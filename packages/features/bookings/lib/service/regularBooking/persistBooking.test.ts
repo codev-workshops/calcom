@@ -10,6 +10,7 @@ import {
   type PersistBookingParams,
   persistBooking,
   recordRoundRobinAssignmentReason,
+  rethrowBookingSaveError,
   withBookingIdentifiers,
 } from "./persistBooking";
 
@@ -224,5 +225,30 @@ describe("persistBooking", () => {
       "Error when saving booking to db",
       "db down"
     );
+  });
+});
+
+describe("rethrowBookingSaveError", () => {
+  it("logs the error and maps unique constraint violations to a BookingConflict 409", () => {
+    const logger = { error: vi.fn() } as unknown as PersistBookingParams["logger"];
+    const error = (() => {
+      try {
+        rethrowBookingSaveError(Object.assign(new Error("unique"), { code: "P2002", meta: {} }), 5, logger);
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(error).toBeInstanceOf(HttpError);
+    expect((error as HttpError).statusCode).toBe(409);
+    expect(logger.error).toHaveBeenCalledWith(
+      "Booking 5 failed",
+      "Error when saving booking to db",
+      "unique"
+    );
+  });
+
+  it("rethrows other errors as server errors", () => {
+    const logger = { error: vi.fn() } as unknown as PersistBookingParams["logger"];
+    expect(() => rethrowBookingSaveError(new Error("dry run failed"), 5, logger)).toThrow("dry run failed");
   });
 });

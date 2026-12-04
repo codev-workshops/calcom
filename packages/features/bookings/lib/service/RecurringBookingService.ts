@@ -30,7 +30,7 @@ export const handleNewRecurringBooking = async (
   const firstBooking = data[0];
   const isRoundRobin = firstBooking.schedulingType === SchedulingType.ROUND_ROBIN;
 
-  let luckyUsers = undefined;
+  let luckyUsers;
 
   const handleBookingMeta = {
     userId: input.userId,

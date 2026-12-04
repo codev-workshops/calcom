@@ -212,25 +212,28 @@ async function createBookingWithSideData({
 }
 
 /**
+ * Logs a failure to save a booking and rethrows it; unique-constraint violations become a 409 BookingConflict.
+ */
+export function rethrowBookingSaveError(_err: unknown, eventTypeId: number, logger: Logger<unknown>): never {
+  const err = getServerErrorFromUnknown(_err);
+  logger.error(`Booking ${eventTypeId} failed`, "Error when saving booking to db", err.message);
+  if (err.cause && typeof err.cause === "object" && "code" in err.cause && err.cause.code === "P2002") {
+    throw new HttpError({
+      statusCode: 409,
+      message: ErrorCode.BookingConflict,
+    });
+  }
+  throw err;
+}
+
+/**
  * Saves a non-dry-run booking and everything that is written together with it (last-active timestamp,
- * round robin assignment reason, booking seat). Unique-constraint violations become a 409 BookingConflict.
+ * round robin assignment reason, booking seat). Save errors are handled by rethrowBookingSaveError.
  */
 export async function persistBooking(params: PersistBookingParams) {
   try {
     return await createBookingWithSideData(params);
   } catch (_err) {
-    const err = getServerErrorFromUnknown(_err);
-    params.logger.error(
-      `Booking ${params.eventTypeId} failed`,
-      "Error when saving booking to db",
-      err.message
-    );
-    if (err.cause && typeof err.cause === "object" && "code" in err.cause && err.cause.code === "P2002") {
-      throw new HttpError({
-        statusCode: 409,
-        message: ErrorCode.BookingConflict,
-      });
-    }
-    throw err;
+    rethrowBookingSaveError(_err, params.eventTypeId, params.logger);
   }
 }
