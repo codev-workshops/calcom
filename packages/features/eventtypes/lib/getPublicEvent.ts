@@ -8,15 +8,12 @@ import { getBookerBaseUrlSync } from "@calcom/features/ee/organizations/lib/getB
 import { getSlugOrRequestedSlug } from "@calcom/features/ee/organizations/lib/orgDomains";
 import { getDefaultEvent, getUsernameList } from "@calcom/features/eventtypes/lib/defaultEvents";
 import { UserRepository } from "@calcom/features/users/repositories/UserRepository";
-import { getOrgOrTeamAvatar } from "@calcom/lib/defaultAvatarImage";
-import { getPlaceholderAvatar } from "@calcom/lib/defaultAvatarImage";
+import { getOrgOrTeamAvatar, getPlaceholderAvatar } from "@calcom/lib/defaultAvatarImage";
 import { getUserAvatarUrl } from "@calcom/lib/getAvatarUrl";
 import { isRecurringEvent, parseRecurringEvent } from "@calcom/lib/isRecurringEvent";
 import { markdownToSafeHTML } from "@calcom/lib/markdownToSafeHTML";
 import type { PrismaClient } from "@calcom/prisma";
-import type { User as UserType } from "@calcom/prisma/client";
-import type { Prisma } from "@calcom/prisma/client";
-import type { Team } from "@calcom/prisma/client";
+import type { Prisma, Team, User as UserType } from "@calcom/prisma/client";
 import type { BookerLayoutSettings } from "@calcom/prisma/zod-utils";
 import {
   BookerLayouts,
@@ -517,26 +514,25 @@ export const getPublicEvent = async (
       length: eventWithUserProfiles.length,
     });
   }
-  const isTeamAdminOrOwner = await prisma.membership.findFirst({
-    where: {
-      userId: currentUserId ?? -1,
-      teamId: event.teamId ?? -1,
-      accepted: true,
-      role: { in: ["ADMIN", "OWNER"] },
-    },
-  });
+  if (event.team?.isPrivate) {
+    const adminTeamIds = [event.teamId, event.team.parentId].filter((id): id is number => id != null);
+    // Anonymous visitors can never be team or org admins, so only query when someone is logged in.
+    let isTeamOrOrgAdminOrOwner = null;
+    if (currentUserId && adminTeamIds.length) {
+      isTeamOrOrgAdminOrOwner = await prisma.membership.findFirst({
+        where: {
+          userId: currentUserId,
+          teamId: { in: adminTeamIds },
+          accepted: true,
+          role: { in: ["ADMIN", "OWNER"] },
+        },
+        select: { id: true },
+      });
+    }
 
-  const isOrgAdminOrOwner = await prisma.membership.findFirst({
-    where: {
-      userId: currentUserId ?? -1,
-      teamId: event.team?.parentId ?? -1,
-      accepted: true,
-      role: { in: ["ADMIN", "OWNER"] },
-    },
-  });
-
-  if (event.team?.isPrivate && !isTeamAdminOrOwner && !isOrgAdminOrOwner) {
-    users = [];
+    if (!isTeamOrOrgAdminOrOwner) {
+      users = [];
+    }
   }
 
   return {
@@ -655,7 +651,7 @@ export async function getUsersFromEvent(
     // getOwnerFromUsersArray is used here for backward compatibility when team event type has users[] but not hosts[]
     return eventHosts.length
       ? eventHosts.filter((host) => host.user.username).map(mapHostsToUsers)
-      : (await getOwnerFromUsersArray(prisma, id)) ?? [];
+      : ((await getOwnerFromUsersArray(prisma, id)) ?? []);
   }
   if (!owner) {
     return null;
