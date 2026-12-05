@@ -202,7 +202,7 @@ jobs:
   publish-report:
     name: Publish HTML report
     needs: [get-pr-info, merge-reports]
-    if: ${{ needs.get-pr-info.outputs.pr-number != '' }}
+    if: ${{ github.repository == 'calcom/cal.com' && needs.get-pr-info.outputs.pr-number != '' }}
     uses: ./.github/workflows/publish-report.yml
     with:
       head_branch: ${{ needs.get-pr-info.outputs.head-branch }}

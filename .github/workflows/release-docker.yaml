@@ -27,6 +27,7 @@ on:
 
 jobs:
   release-amd64:
+    if: github.repository == 'calcom/cal.com'
     name: "Release AMD64"
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
@@ -81,6 +82,7 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.CI_SLACK_WEBHOOK_URL }}
 
   release-arm:
+    if: github.repository == 'calcom/cal.com'
     name: "Release ARM"
     runs-on: ubuntu-24.04-arm
     steps:

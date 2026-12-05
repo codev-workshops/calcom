@@ -9,6 +9,7 @@ on:
 
 jobs:
   cron-scheduleEmailReminders:
+    if: github.repository == 'calcom/cal.com'
     env:
       APP_URL: ${{ secrets.APP_URL }}
       CRON_API_KEY: ${{ secrets.CRON_API_KEY }}
