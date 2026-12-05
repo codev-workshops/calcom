@@ -1,42 +1,30 @@
-import short, { uuid } from "short-uuid";
-import { v5 as uuidv5 } from "uuid";
-
 import processExternalId from "@calcom/app-store/_utils/calendars/processExternalId";
 import { getPaymentAppData } from "@calcom/app-store/_utils/payments/getPaymentAppData";
-import {
-  enrichHostsWithDelegationCredentials,
-  getFirstDelegationConferencingCredentialAppLocation,
-} from "@calcom/app-store/delegationCredential";
 import { metadata as GoogleMeetMetadata } from "@calcom/app-store/googlevideo/_metadata";
+import { getLocationValueForDB, MeetLocationType } from "@calcom/app-store/locations";
 import {
-  getLocationValueForDB,
-  MeetLocationType,
-  OrganizerDefaultConferencingAppType,
-} from "@calcom/app-store/locations";
-import { getAppFromSlug } from "@calcom/app-store/utils";
-import {
-  eventTypeMetaDataSchemaWithTypedApps,
   eventTypeAppMetadataOptionalSchema,
+  eventTypeMetaDataSchemaWithTypedApps,
 } from "@calcom/app-store/zod-utils";
 import dayjs from "@calcom/dayjs";
 import { scheduleMandatoryReminder } from "@calcom/ee/workflows/lib/reminders/scheduleMandatoryReminder";
 import getICalUID from "@calcom/emails/lib/getICalUID";
-import { CalendarEventBuilder } from "@calcom/features/CalendarEventBuilder";
-import { verifyCodeUnAuthenticated } from "@calcom/features/auth/lib/verifyCodeUnAuthenticated";
-import EventManager, { placeholderCreatedEvent } from "@calcom/features/bookings/lib/EventManager";
-import type { BookingDataSchemaGetter } from "@calcom/features/bookings/lib/dto/types";
+import { makeGuestActor } from "@calcom/features/booking-audit/lib/makeActor";
 import type {
-  CreateRegularBookingData,
-  CreateBookingMeta,
+  BookingDataSchemaGetter,
   BookingHandlerInput,
+  CreateBookingMeta,
+  CreateRegularBookingData,
 } from "@calcom/features/bookings/lib/dto/types";
+import EventManager, { placeholderCreatedEvent } from "@calcom/features/bookings/lib/EventManager";
 import type { CheckBookingAndDurationLimitsService } from "@calcom/features/bookings/lib/handleNewBooking/checkBookingAndDurationLimits";
 import { handlePayment } from "@calcom/features/bookings/lib/handlePayment";
 import { handleWebhookTrigger } from "@calcom/features/bookings/lib/handleWebhookTrigger";
 import { isEventTypeLoggingEnabled } from "@calcom/features/bookings/lib/isEventTypeLoggingEnabled";
-import { BookingEventHandlerService } from "@calcom/features/bookings/lib/onBookingEvents/BookingEventHandlerService";
+import type { BookingEventHandlerService } from "@calcom/features/bookings/lib/onBookingEvents/BookingEventHandlerService";
 import type { BookingRescheduledPayload } from "@calcom/features/bookings/lib/onBookingEvents/types.d";
-import { BookingEmailAndSmsTasker } from "@calcom/features/bookings/lib/tasker/BookingEmailAndSmsTasker";
+import type { BookingEmailAndSmsTasker } from "@calcom/features/bookings/lib/tasker/BookingEmailAndSmsTasker";
+import { CalendarEventBuilder } from "@calcom/features/CalendarEventBuilder";
 import { getSpamCheckService } from "@calcom/features/di/watchlist/containers/SpamCheckService.container";
 import { CreditService } from "@calcom/features/ee/billing/credit-service";
 import { getBookerBaseUrl } from "@calcom/features/ee/organizations/lib/getBookerUrlServer";
@@ -44,9 +32,8 @@ import AssignmentReasonRecorder from "@calcom/features/ee/round-robin/assignment
 import { getAllWorkflowsFromEventType } from "@calcom/features/ee/workflows/lib/getAllWorkflowsFromEventType";
 import { WorkflowService } from "@calcom/features/ee/workflows/lib/service/WorkflowService";
 import { WorkflowRepository } from "@calcom/features/ee/workflows/repositories/WorkflowRepository";
-import { getUsernameList } from "@calcom/features/eventtypes/lib/defaultEvents";
 import { getEventName, updateHostInEventName } from "@calcom/features/eventtypes/lib/eventNaming";
-import { FeaturesRepository } from "@calcom/features/flags/features.repository";
+import type { FeaturesRepository } from "@calcom/features/flags/features.repository";
 import { getFullName } from "@calcom/features/form-builder/utils";
 import type { HashedLinkService } from "@calcom/features/hashedLink/lib/service/HashedLinkService";
 import { ProfileRepository } from "@calcom/features/profile/repositories/ProfileRepository";
@@ -56,18 +43,14 @@ import { UsersRepository } from "@calcom/features/users/users.repository";
 import type { GetSubscriberOptions } from "@calcom/features/webhooks/lib/getWebhooks";
 import getWebhooks from "@calcom/features/webhooks/lib/getWebhooks";
 import {
-  deleteWebhookScheduledTriggers,
   cancelNoShowTasksForBooking,
+  deleteWebhookScheduledTriggers,
   scheduleTrigger,
 } from "@calcom/features/webhooks/lib/scheduleTrigger";
 import type { EventPayloadType, EventTypeInfo } from "@calcom/features/webhooks/lib/sendPayload";
 import { getVideoCallUrlFromCalEvent } from "@calcom/lib/CalEventParser";
-import { groupHostsByGroupId } from "@calcom/lib/bookings/hostGroupUtils";
-import { shouldIgnoreContactOwner } from "@calcom/lib/bookings/routing/utils";
-import { DEFAULT_GROUP_ID, ENABLE_ASYNC_TASKER } from "@calcom/lib/constants";
+import { ENABLE_ASYNC_TASKER } from "@calcom/lib/constants";
 import { ErrorCode } from "@calcom/lib/errorCodes";
-import { ErrorWithCode } from "@calcom/lib/errors";
-import { extractBaseEmail } from "@calcom/lib/extract-base-email";
 import getOrgIdFromMemberOrTeamId from "@calcom/lib/getOrgIdFromMemberOrTeamId";
 import { getTeamIdFromEventType } from "@calcom/lib/getTeamIdFromEventType";
 import { HttpError } from "@calcom/lib/http-error";
@@ -79,68 +62,89 @@ import { getTranslation } from "@calcom/lib/server/i18n";
 import { getTimeFormatStringFromUserTimeFormat } from "@calcom/lib/timeFormat";
 import { distributedTracing } from "@calcom/lib/tracing/factory";
 import type { PrismaClient } from "@calcom/prisma";
-import type { DestinationCalendar, Prisma, User, AssignmentReasonEnum } from "@calcom/prisma/client";
+import type { AssignmentReasonEnum, DestinationCalendar, Prisma, User } from "@calcom/prisma/client";
 import {
   BookingStatus,
+  CreationSource,
   SchedulingType,
   WebhookTriggerEvents,
   WorkflowTriggerEvents,
-  CreationSource,
 } from "@calcom/prisma/enums";
-import { userMetadata as userMetadataSchema } from "@calcom/prisma/zod-utils";
 import type {
   AdditionalInformation,
   AppsStatus,
-  CalendarEvent,
   CalEventResponses,
+  CalendarEvent,
 } from "@calcom/types/Calendar";
-import type { CredentialForCalendarService } from "@calcom/types/Credential";
 import type { EventResult, PartialReference } from "@calcom/types/EventManager";
-
+import short, { uuid } from "short-uuid";
+import { v5 as uuidv5 } from "uuid";
 import type { BookingRepository } from "../../repositories/BookingRepository";
-import { BookingActionMap, BookingEmailSmsHandler, type BookingActionType } from "../BookingEmailSmsHandler";
+import { BookingActionMap, type BookingActionType, BookingEmailSmsHandler } from "../BookingEmailSmsHandler";
 import { getAllCredentialsIncludeServiceAccountKey } from "../getAllCredentialsForUsersOnEvent/getAllCredentials";
 import { refreshCredentials } from "../getAllCredentialsForUsersOnEvent/refreshCredentials";
 import getBookingDataSchema from "../getBookingDataSchema";
-import { LuckyUserService } from "../getLuckyUser";
+import type { LuckyUserService } from "../getLuckyUser";
 import { addVideoCallDataToEvent } from "../handleNewBooking/addVideoCallDataToEvent";
-import { checkActiveBookingsLimitForBooker } from "../handleNewBooking/checkActiveBookingsLimitForBooker";
-import { checkIfBookerEmailIsBlocked } from "../handleNewBooking/checkIfBookerEmailIsBlocked";
-import { createBooking } from "../handleNewBooking/createBooking";
-import type { Booking } from "../handleNewBooking/createBooking";
-import { ensureAvailableUsers } from "../handleNewBooking/ensureAvailableUsers";
+import type { Booking, createBooking } from "../handleNewBooking/createBooking";
 import { getBookingData } from "../handleNewBooking/getBookingData";
 import { getCustomInputsResponses } from "../handleNewBooking/getCustomInputsResponses";
 import { getEventType } from "../handleNewBooking/getEventType";
-import type { getEventTypeResponse } from "../handleNewBooking/getEventTypesFromDB";
 import { getLocationValuesForDb } from "../handleNewBooking/getLocationValuesForDb";
 import { getRequiresConfirmationFlags } from "../handleNewBooking/getRequiresConfirmationFlags";
-import { getSeatedBooking } from "../handleNewBooking/getSeatedBooking";
 import { getVideoCallDetails } from "../handleNewBooking/getVideoCallDetails";
 import { handleAppsStatus } from "../handleNewBooking/handleAppsStatus";
 import { loadAndValidateUsers } from "../handleNewBooking/loadAndValidateUsers";
-import { getOriginalRescheduledBooking } from "../handleNewBooking/originalRescheduledBookingUtils";
 import type { BookingType } from "../handleNewBooking/originalRescheduledBookingUtils";
 import { scheduleNoShowTriggers } from "../handleNewBooking/scheduleNoShowTriggers";
-import type { IEventTypePaymentCredentialType, Invitee, IsFixedAwareUser } from "../handleNewBooking/types";
+import type { IEventTypePaymentCredentialType } from "../handleNewBooking/types";
 import { validateBookingTimeIsNotOutOfBounds } from "../handleNewBooking/validateBookingTimeIsNotOutOfBounds";
 import { validateEventLength } from "../handleNewBooking/validateEventLength";
 import handleSeats from "../handleSeats/handleSeats";
 import type { IBookingService } from "../interfaces/IBookingService";
-import { isWithinMinimumRescheduleNotice } from "../reschedule/isWithinMinimumRescheduleNotice";
-import { makeGuestActor } from "@calcom/features/booking-audit/lib/makeActor";
+import { emitBookingAuditEvent } from "./regularBooking/emitBookingAuditEvent";
+import { findExistingAttendeeBookingResponse } from "./regularBooking/findExistingAttendeeBooking";
+import { handleBookingPayment } from "./regularBooking/handleBookingPayment";
+import { resolveOrganizerUser } from "./regularBooking/hostSelectionHelpers";
+import {
+  type AssignmentReason,
+  type CreatedBooking,
+  persistBooking,
+  rethrowBookingSaveError,
+} from "./regularBooking/persistBooking";
+import {
+  buildBookingAttendees,
+  getAttendeeLocaleOnReschedule,
+  resolveBookingLocationType,
+} from "./regularBooking/resolveBookingParticipants";
+import {
+  isNormalOrFirstRecurringBooking,
+  resolveRescheduleBookingContext,
+  validateRescheduleRestrictions,
+} from "./regularBooking/resolveRescheduleContext";
+import { resolveSeatedBookingState } from "./regularBooking/resolveSeatedBookingHosts";
+import { runPostBookingTasks } from "./regularBooking/runPostBookingTasks";
+import { selectBookingHosts } from "./regularBooking/selectBookingHosts";
+import {
+  sendBookingRequestedEmails,
+  syncBookingCalendarEvents,
+} from "./regularBooking/syncBookingCalendarEvents";
+import { buildBookingWebhookData, triggerBookingWebhooks } from "./regularBooking/triggerBookingWebhooks";
+import {
+  assertBookerEmailNotBlocked,
+  checkActiveBookingsLimitForNewBooking,
+  verifyBookerEmailCode,
+} from "./regularBooking/validateBooker";
+import {
+  assertValidEventTypeForBooking,
+  getEventTimeZone,
+  isTeamSchedulingType,
+  loadRoutingFormResponse,
+  resolveContactOwnerEmail,
+  resolveDynamicUserList,
+} from "./regularBooking/validateEventType";
 
 const translator = short();
-
-type IsFixedAwareUserWithCredentials = Omit<IsFixedAwareUser, "credentials"> & {
-  credentials: CredentialForCalendarService[];
-};
-
-function assertNonEmptyArray<T>(arr: T[]): asserts arr is [T, ...T[]] {
-  if (arr.length === 0) {
-    throw new Error("Array should have at least one item, but it's empty");
-  }
-}
 
 function getICalSequence(originalRescheduledBooking: BookingType | null) {
   // If new booking set the sequence to 0
@@ -157,9 +161,6 @@ function getICalSequence(originalRescheduledBooking: BookingType | null) {
   return originalRescheduledBooking.iCalSequence + 1;
 }
 
-type CreatedBooking = Booking & {
-  isShortCircuitedBooking?: boolean;
-} & { appsStatus?: AppsStatus[]; paymentUid?: string; paymentId?: number };
 type ReturnTypeCreateBooking = Awaited<ReturnType<typeof createBooking>>;
 export const buildDryRunBooking = ({
   eventTypeId,
@@ -257,13 +258,6 @@ export const buildDryRunBooking = ({
   return {
     booking,
     troubleshooterData,
-  };
-};
-
-const buildDryRunEventManager = () => {
-  return {
-    create: async () => ({ results: [], referencesToCreate: [] }),
-    reschedule: async () => ({ results: [], referencesToCreate: [] }),
   };
 };
 
@@ -398,65 +392,6 @@ function buildTroubleshooterData({
   return troubleshooterData;
 }
 
-function formatAvailabilitySnapshot(data: {
-  dateRanges: { start: dayjs.Dayjs; end: dayjs.Dayjs }[];
-  oooExcludedDateRanges: { start: dayjs.Dayjs; end: dayjs.Dayjs }[];
-}) {
-  return {
-    ...data,
-    dateRanges: data.dateRanges.map(({ start, end }) => ({
-      start: start.toISOString(),
-      end: end.toISOString(),
-    })),
-    oooExcludedDateRanges: data.oooExcludedDateRanges.map(({ start, end }) => ({
-      start: start.toISOString(),
-      end: end.toISOString(),
-    })),
-  };
-}
-
-function buildBookingCreatedPayload({
-  booking,
-  organizerUserId,
-  hashedLink,
-  isDryRun,
-  organizationId,
-}: {
-  booking: {
-    id: number;
-    uid: string;
-    startTime: Date;
-    endTime: Date;
-    status: BookingStatus;
-    userId: number | null;
-  };
-  organizerUserId: number;
-  hashedLink: string | null;
-  isDryRun: boolean;
-  organizationId: number | null;
-}) {
-  return {
-    config: {
-      isDryRun,
-    },
-    bookingFormData: {
-      hashedLink,
-    },
-    booking: {
-      id: booking.id,
-      uid: booking.uid,
-      startTime: booking.startTime,
-      endTime: booking.endTime,
-      status: booking.status,
-      userId: booking.userId,
-      user: {
-        id: organizerUserId,
-      },
-    },
-    organizationId,
-  };
-}
-
 export interface IBookingServiceDependencies {
   checkBookingAndDurationLimitsService: CheckBookingAndDurationLimitsService;
   prismaClient: PrismaClient;
@@ -467,57 +402,6 @@ export interface IBookingServiceDependencies {
   bookingEmailAndSmsTasker: BookingEmailAndSmsTasker;
   featuresRepository: FeaturesRepository;
   bookingEventHandler: BookingEventHandlerService;
-}
-
-async function validateRescheduleRestrictions({
-  rescheduleUid,
-  userId,
-  eventType,
-}: {
-  rescheduleUid: string | null | undefined;
-  userId: number | null;
-  eventType: { seatsPerTimeSlot: number | null; minimumRescheduleNotice: number | null } | null;
-}): Promise<void> {
-  if (!rescheduleUid || !eventType) {
-    return; // Not a reschedule, skip validation
-  }
-
-  const bookingSeat = rescheduleUid ? await getSeatedBooking(rescheduleUid) : null;
-  const actualRescheduleUid = bookingSeat ? bookingSeat.booking.uid : rescheduleUid;
-
-  if (!actualRescheduleUid) {
-    return; // No valid reschedule UID
-  }
-
-  try {
-    const originalRescheduledBooking = await getOriginalRescheduledBooking(
-      actualRescheduleUid,
-      !!eventType.seatsPerTimeSlot
-    );
-
-    // Check if user is the organizer
-    const isUserOrganizer =
-      userId && originalRescheduledBooking.userId && userId === originalRescheduledBooking.userId;
-
-    // Check minimum reschedule notice (only for non-organizers)
-    const { minimumRescheduleNotice } = originalRescheduledBooking.eventType || {};
-    if (
-      !isUserOrganizer &&
-      isWithinMinimumRescheduleNotice(originalRescheduledBooking.startTime, minimumRescheduleNotice ?? null)
-    ) {
-      throw new HttpError({
-        statusCode: 403,
-        message: "Rescheduling is not allowed within the minimum notice period before the event",
-      });
-    }
-  } catch (error) {
-    // Re-throw HttpError (including our 403 validation error)
-    if (error instanceof HttpError) {
-      throw error;
-    }
-    // For other errors (like booking not found), let the service handle it later
-    // We don't want to fail early validation for these cases
-  }
 }
 
 /**
@@ -582,9 +466,7 @@ async function handler(
   } = input;
   let bookingEmailsAndSmsTaskerAction: BookingActionType = BookingActionMap.requested;
 
-  const traceContext = passedTraceContext
-    ? passedTraceContext
-    : distributedTracing.createTrace("booking_creation");
+  const traceContext = passedTraceContext ?? distributedTracing.createTrace("booking_creation");
 
   const tracingLogger = distributedTracing.getTracingLogger(traceContext, {
     eventTypeId: rawBookingData.eventTypeId,
@@ -603,12 +485,7 @@ async function handler(
   await validateRescheduleRestrictions({
     rescheduleUid: rawBookingData.rescheduleUid,
     userId: userId ?? null,
-    eventType: eventType
-      ? {
-        seatsPerTimeSlot: eventType.seatsPerTimeSlot,
-        minimumRescheduleNotice: eventType.minimumRescheduleNotice ?? null,
-      }
-      : null,
+    eventType,
   });
 
   const bookingDataSchema = bookingDataSchemaGetter({
@@ -653,19 +530,12 @@ async function handler(
 
   const emailsAndSmsHandler = new BookingEmailSmsHandler({ logger: tracingLogger });
 
-  try {
-    await checkIfBookerEmailIsBlocked({
-      loggedInUserId: userId,
-      bookerEmail,
-      verificationCode: reqBody.verificationCode,
-      isReschedule: !!rawBookingData.rescheduleUid,
-    });
-  } catch (error) {
-    if (error instanceof ErrorWithCode) {
-      throw new HttpError({ statusCode: 403, message: error.message });
-    }
-    throw error;
-  }
+  await assertBookerEmailNotBlocked({
+    loggedInUserId: userId,
+    bookerEmail,
+    verificationCode: reqBody.verificationCode,
+    isReschedule: !!rawBookingData.rescheduleUid,
+  });
 
   const spamCheckService = getSpamCheckService();
   const eventOrganizationId = await getEventOrganizationId({
@@ -674,33 +544,21 @@ async function handler(
 
   spamCheckService.startCheck({ email: bookerEmail, organizationId: eventOrganizationId });
 
-  if (!rawBookingData.rescheduleUid) {
-    await checkActiveBookingsLimitForBooker({
-      eventTypeId,
-      maxActiveBookingsPerBooker: eventType.maxActiveBookingsPerBooker,
-      bookerEmail,
-      offerToRescheduleLastBooking: eventType.maxActiveBookingPerBookerOfferReschedule,
-    });
-  }
+  await checkActiveBookingsLimitForNewBooking({
+    rescheduleUid: rawBookingData.rescheduleUid,
+    eventTypeId,
+    maxActiveBookingsPerBooker: eventType.maxActiveBookingsPerBooker,
+    bookerEmail,
+    bookingStart: reqBody.start,
+    offerToRescheduleLastBooking: eventType.maxActiveBookingPerBookerOfferReschedule,
+  });
 
-  if (eventType.requiresBookerEmailVerification && !rawBookingData.rescheduleUid) {
-    const verificationCode = reqBody.verificationCode;
-    if (!verificationCode) {
-      throw new HttpError({
-        statusCode: 400,
-        message: "email_verification_required",
-      });
-    }
-
-    try {
-      await verifyCodeUnAuthenticated(bookerEmail, verificationCode);
-    } catch {
-      throw new HttpError({
-        statusCode: 400,
-        message: "invalid_verification_code",
-      });
-    }
-  }
+  await verifyBookerEmailCode({
+    requiresBookerEmailVerification: eventType.requiresBookerEmailVerification,
+    rescheduleUid: rawBookingData.rescheduleUid,
+    verificationCode: reqBody.verificationCode,
+    bookerEmail,
+  });
 
   if (isEventTypeLoggingEnabled({ eventTypeId, usernameOrTeamName: reqBody.user })) {
     tracingLogger.settings.minLevel = 0;
@@ -710,29 +568,22 @@ async function handler(
   // Why are we only using "en" locale
   const tGuests = await getTranslation("en", "common");
 
-  const dynamicUserList = Array.isArray(reqBody.user) ? reqBody.user : getUsernameList(reqBody.user);
-  if (!eventType)
-    throw new HttpError({
-      statusCode: 404,
-      message: "event_type_not_found",
-    });
+  const dynamicUserList = resolveDynamicUserList(reqBody.user);
+  assertValidEventTypeForBooking(eventType);
 
-  if (eventType.seatsPerTimeSlot && eventType.recurringEvent) {
-    throw new HttpError({
-      statusCode: 400,
-      message: "recurring_event_seats_error",
-    });
-  }
-
-  const bookingSeat = reqBody.rescheduleUid ? await getSeatedBooking(reqBody.rescheduleUid) : null;
-  const rescheduleUid = bookingSeat ? bookingSeat.booking.uid : reqBody.rescheduleUid;
-  const isNormalBookingOrFirstRecurringSlot = input.bookingData.allRecurringDates
-    ? !!input.bookingData.isFirstRecurringSlot
-    : true;
-
-  let originalRescheduledBooking = rescheduleUid
-    ? await getOriginalRescheduledBooking(rescheduleUid, !!eventType.seatsPerTimeSlot)
-    : null;
+  const {
+    bookingSeat,
+    rescheduleUid,
+    originalRescheduledBooking: initialRescheduledBooking,
+  } = await resolveRescheduleBookingContext({
+    rescheduleUid: reqBody.rescheduleUid,
+    hasSeatsPerTimeSlot: !!eventType.seatsPerTimeSlot,
+  });
+  let originalRescheduledBooking = initialRescheduledBooking;
+  const isNormalBookingOrFirstRecurringSlot = isNormalOrFirstRecurringBooking(
+    input.bookingData.allRecurringDates,
+    input.bookingData.isFirstRecurringSlot
+  );
 
   const paymentAppData = getPaymentAppData({
     ...eventType,
@@ -749,53 +600,25 @@ async function handler(
   });
 
   // For unconfirmed bookings or round robin bookings with the same attendee and timeslot, return the original booking
-  if (
-    (!isConfirmedByDefault && !userReschedulingIsOwner) ||
-    eventType.schedulingType === SchedulingType.ROUND_ROBIN
-  ) {
-    const requiresPayment = !Number.isNaN(paymentAppData.price) && paymentAppData.price > 0;
+  const existingAttendeeBookingResponse = await findExistingAttendeeBookingResponse({
+    bookingRepository: deps.bookingRepository,
+    eventTypeId,
+    schedulingType: eventType.schedulingType,
+    isConfirmedByDefault,
+    userReschedulingIsOwner,
+    paymentPrice: paymentAppData.price,
+    bookerEmail,
+    bookerPhoneNumber,
+    bookingStart: reqBody.start,
+    isDryRun,
+    troubleshooterData,
+  });
 
-    const existingBooking = await deps.bookingRepository.getValidBookingFromEventTypeForAttendee({
-      eventTypeId,
-      bookerEmail,
-      bookerPhoneNumber,
-      startTime: new Date(dayjs(reqBody.start).utc().format()),
-      filterForUnconfirmed: !isConfirmedByDefault,
-    });
-
-    if (existingBooking) {
-      const hasPayments = existingBooking.payment.length > 0;
-      const isPaidBooking = existingBooking.paid || !hasPayments;
-
-      const shouldShowPaymentForm = requiresPayment && !isPaidBooking;
-
-      const firstPayment = shouldShowPaymentForm ? existingBooking.payment[0] : undefined;
-
-      const bookingResponse = {
-        ...existingBooking,
-        user: {
-          ...existingBooking.user,
-          email: null,
-        },
-        paymentRequired: shouldShowPaymentForm,
-        seatReferenceUid: "",
-      };
-
-      return {
-        ...bookingResponse,
-        luckyUsers: bookingResponse.userId ? [bookingResponse.userId] : [],
-        isDryRun,
-        ...(isDryRun ? { troubleshooterData } : {}),
-        paymentUid: firstPayment?.uid,
-        paymentId: firstPayment?.id,
-      };
-    }
+  if (existingAttendeeBookingResponse) {
+    return existingAttendeeBookingResponse;
   }
 
-  const isTeamEventType =
-    !!eventType.schedulingType && ["COLLECTIVE", "ROUND_ROBIN"].includes(eventType.schedulingType);
-
-  const shouldServeCache = false;
+  const isTeamEventType = isTeamSchedulingType(eventType.schedulingType);
 
   tracingLogger.info(
     `Booking eventType ${eventTypeId} started`,
@@ -823,9 +646,7 @@ async function handler(
     })
   );
 
-  const user = eventType.users.find((user) => user.id === eventType.userId);
-  const userSchedule = user?.schedules.find((schedule) => schedule.id === user?.defaultScheduleId);
-  const eventTimeZone = eventType.schedule?.timeZone ?? userSchedule?.timeZone;
+  const eventTimeZone = getEventTimeZone(eventType);
 
   await validateBookingTimeIsNotOutOfBounds<typeof eventType>(
     reqBody.start,
@@ -843,43 +664,19 @@ async function handler(
     logger: tracingLogger,
   });
 
-  const contactOwnerFromReq = reqBody.teamMemberEmail ?? null;
-
-  const skipContactOwner = shouldIgnoreContactOwner({
-    skipContactOwner: reqBody.skipContactOwner ?? null,
-    rescheduleUid: reqBody.rescheduleUid ?? null,
-    routedTeamMemberIds: routedTeamMemberIds ?? null,
+  const { contactOwnerFromReq, contactOwnerEmail } = resolveContactOwnerEmail({
+    teamMemberEmail: reqBody.teamMemberEmail,
+    skipContactOwner: reqBody.skipContactOwner,
+    rescheduleUid: reqBody.rescheduleUid,
+    routedTeamMemberIds,
   });
-
-  const contactOwnerEmail = skipContactOwner ? null : contactOwnerFromReq;
   const crmRecordId: string | undefined = reqBody.crmRecordId ?? undefined;
 
-  let routingFormResponse = null;
-
-  if (routedTeamMemberIds) {
-    //routingFormResponseId could be 0 for dry run. So, we just avoid undefined value
-    if (routingFormResponseId === undefined) {
-      throw new HttpError({
-        statusCode: 400,
-        message: "Missing routingFormResponseId",
-      });
-    }
-    routingFormResponse = await deps.prismaClient.app_RoutingForms_FormResponse.findUnique({
-      where: {
-        id: routingFormResponseId,
-      },
-      select: {
-        response: true,
-        form: {
-          select: {
-            routes: true,
-            fields: true,
-          },
-        },
-        chosenRouteId: true,
-      },
-    });
-  }
+  const routingFormResponse = await loadRoutingFormResponse({
+    routedTeamMemberIds,
+    routingFormResponseId,
+    prismaClient: deps.prismaClient,
+  });
 
   const { qualifiedRRUsers, additionalFallbackRRUsers, fixedUsers } = await loadAndValidateUsers({
     hostname,
@@ -915,459 +712,77 @@ async function handler(
     });
   }
 
-  let luckyUserResponse;
-  let isFirstSeat = true;
-  let availableUsers: IsFixedAwareUser[] = [];
+  const seatedBookingState = await resolveSeatedBookingState({
+    seatsPerTimeSlot: eventType.seatsPerTimeSlot,
+    eventTypeId: eventType.id,
+    schedulingType: eventType.schedulingType,
+    bookingStart: reqBody.start,
+    users,
+    prismaClient: deps.prismaClient,
+  });
 
-  if (eventType.seatsPerTimeSlot) {
-    const booking = await deps.prismaClient.booking.findFirst({
-      where: {
-        eventTypeId: eventType.id,
-        startTime: new Date(dayjs(reqBody.start).utc().format()),
-        status: BookingStatus.ACCEPTED,
-      },
-      select: {
-        userId: true,
-        attendees: { select: { email: true } },
-      },
-    });
-
-    if (booking) {
-      isFirstSeat = false;
-      if (eventType.schedulingType === SchedulingType.ROUND_ROBIN) {
-        const fixedHosts = users.filter((user) => user.isFixed);
-        const originalNonFixedHost = users.find((user) => !user.isFixed && user.id === booking.userId);
-
-        if (originalNonFixedHost) {
-          users = [...fixedHosts, originalNonFixedHost];
-        } else {
-          const attendeeEmailSet = new Set(booking.attendees.map((attendee) => attendee.email));
-
-          // In this case, the first booking user is a fixed host, so the chosen non-fixed host is added as an attendee of the booking
-          const nonFixedAttendeeHost = users.find(
-            (user) => !user.isFixed && attendeeEmailSet.has(user.email)
-          );
-          users = [...fixedHosts, ...(nonFixedAttendeeHost ? [nonFixedAttendeeHost] : [])];
-        }
-      }
-    }
-  }
-
-  //checks what users are available
-  if (isFirstSeat) {
-    const eventTypeWithUsers: Omit<getEventTypeResponse, "users"> & {
-      users: IsFixedAwareUserWithCredentials[];
-    } = {
-      ...eventType,
-      minimumRescheduleNotice: eventType.minimumRescheduleNotice ?? null,
-      users: users as IsFixedAwareUserWithCredentials[],
-      ...(eventType.recurringEvent && {
-        recurringEvent: {
-          ...eventType.recurringEvent,
-          count: recurringCount || eventType.recurringEvent.count,
-        },
-      }),
-    };
-    if (
-      input.bookingData.allRecurringDates &&
-      input.bookingData.isFirstRecurringSlot &&
-      input.bookingData.numSlotsToCheckForAvailability
-    ) {
-      const isTeamEvent =
-        eventType.schedulingType === SchedulingType.COLLECTIVE ||
-        eventType.schedulingType === SchedulingType.ROUND_ROBIN;
-
-      const fixedUsers = isTeamEvent
-        ? eventTypeWithUsers.users.filter((user: IsFixedAwareUserWithCredentials) => user.isFixed)
-        : [];
-
-      for (
-        let i = 0;
-        i < input.bookingData.allRecurringDates.length &&
-        i < input.bookingData.numSlotsToCheckForAvailability;
-        i++
-      ) {
-        const start = input.bookingData.allRecurringDates[i].start;
-        const end = input.bookingData.allRecurringDates[i].end;
-        if (isTeamEvent) {
-          // each fixed user must be available
-          for (const key in fixedUsers) {
-            if (!skipAvailabilityCheck) {
-              await ensureAvailableUsers(
-                { ...eventTypeWithUsers, users: [fixedUsers[key]] },
-                {
-                  dateFrom: dayjs(start).tz(reqBody.timeZone).format(),
-                  dateTo: dayjs(end).tz(reqBody.timeZone).format(),
-                  timeZone: reqBody.timeZone,
-                  originalRescheduledBooking: originalRescheduledBooking ?? null,
-                },
-                tracingLogger,
-                shouldServeCache
-              );
-            }
-          }
-        } else {
-          if (!skipAvailabilityCheck) {
-            await ensureAvailableUsers(
-              eventTypeWithUsers,
-              {
-                dateFrom: dayjs(start).tz(reqBody.timeZone).format(),
-                dateTo: dayjs(end).tz(reqBody.timeZone).format(),
-                timeZone: reqBody.timeZone,
-                originalRescheduledBooking,
-              },
-              tracingLogger,
-              shouldServeCache
-            );
-          }
-        }
-      }
-    }
-
-    if (!input.bookingData.allRecurringDates || input.bookingData.isFirstRecurringSlot) {
-      try {
-        if (!skipAvailabilityCheck) {
-          availableUsers = await ensureAvailableUsers(
-            { ...eventTypeWithUsers, users: [...qualifiedRRUsers, ...fixedUsers] as IsFixedAwareUser[] },
-            {
-              dateFrom: dayjs(reqBody.start).tz(reqBody.timeZone).format(),
-              dateTo: dayjs(reqBody.end).tz(reqBody.timeZone).format(),
-              timeZone: reqBody.timeZone,
-              originalRescheduledBooking,
-            },
-            tracingLogger,
-            shouldServeCache
-          );
-        } else {
-          availableUsers = [...qualifiedRRUsers, ...fixedUsers] as IsFixedAwareUser[];
-        }
-      } catch {
-        if (additionalFallbackRRUsers.length) {
-          tracingLogger.debug(
-            "Qualified users not available, check for fallback users",
-            safeStringify({
-              qualifiedRRUsers: qualifiedRRUsers.map((user) => user.id),
-              additionalFallbackRRUsers: additionalFallbackRRUsers.map((user) => user.id),
-            })
-          );
-          // can happen when contact owner not available for 2 weeks or fairness would block at least 2 weeks
-          // use fallback instead
-          if (!skipAvailabilityCheck) {
-            availableUsers = await ensureAvailableUsers(
-              {
-                ...eventTypeWithUsers,
-                users: [...additionalFallbackRRUsers, ...fixedUsers] as IsFixedAwareUser[],
-              },
-              {
-                dateFrom: dayjs(reqBody.start).tz(reqBody.timeZone).format(),
-                dateTo: dayjs(reqBody.end).tz(reqBody.timeZone).format(),
-                timeZone: reqBody.timeZone,
-                originalRescheduledBooking,
-              },
-              tracingLogger,
-              shouldServeCache
-            );
-          } else {
-            availableUsers = [...additionalFallbackRRUsers, ...fixedUsers] as IsFixedAwareUser[];
-          }
-        } else {
-          tracingLogger.debug(
-            "Qualified users not available, no fallback users",
-            safeStringify({
-              qualifiedRRUsers: qualifiedRRUsers.map((user) => user.id),
-            })
-          );
-          throw new Error(ErrorCode.NoAvailableUsersFound);
-        }
-      }
-
-      const fixedUserPool: IsFixedAwareUser[] = [];
-      const nonFixedUsers: IsFixedAwareUser[] = [];
-
-      availableUsers.forEach((user) => {
-        if (user.isFixed) {
-          fixedUserPool.push(user);
-        } else {
-          nonFixedUsers.push(user);
-        }
-      });
-
-      // Group non-fixed users by their group IDs
-      const luckyUserPools = groupHostsByGroupId({
-        hosts: nonFixedUsers,
-        hostGroups: eventType.hostGroups,
-      });
-
-      const notAvailableLuckyUsers: typeof users = [];
-
-      tracingLogger.debug(
-        "Computed available users",
-        safeStringify({
-          availableUsers: availableUsers.map((user) => user.id),
-          luckyUserPools: Object.fromEntries(
-            Object.entries(luckyUserPools).map(([groupId, users]) => [groupId, users.map((user) => user.id)])
-          ),
-        })
-      );
-
-      const luckyUsers: typeof users = [];
-      // loop through all non-fixed hosts and get the lucky users
-      // This logic doesn't run when contactOwner is used because in that case, luckUsers.length === 1
-      for (const [groupId, luckyUserPool] of Object.entries(luckyUserPools)) {
-        let luckUserFound = false;
-        while (luckyUserPool.length > 0 && !luckUserFound) {
-          const freeUsers = luckyUserPool.filter(
-            (user) => !luckyUsers.concat(notAvailableLuckyUsers).find((existing) => existing.id === user.id)
-          );
-          // no more freeUsers after subtracting notAvailableLuckyUsers from luckyUsers :(
-          if (freeUsers.length === 0) break;
-          assertNonEmptyArray(freeUsers); // make sure TypeScript knows it too with an assertion; the error will never be thrown.
-          // freeUsers is ensured
-
-          const userIdsSet = new Set(users.map((user) => user.id));
-          const firstUserOrgId = await getOrgIdFromMemberOrTeamId({
-            memberId: eventTypeWithUsers.users[0].id ?? null,
-            teamId: eventType.teamId,
-          });
-          const newLuckyUser = await deps.luckyUserService.getLuckyUser({
-            // find a lucky user that is not already in the luckyUsers array
-            availableUsers: freeUsers,
-            // only hosts from the same group
-            allRRHosts: (
-              await enrichHostsWithDelegationCredentials({
-                orgId: firstUserOrgId ?? null,
-                hosts: eventTypeWithUsers.hosts,
-              })
-            ).filter(
-              (host) =>
-                !host.isFixed &&
-                userIdsSet.has(host.user.id) &&
-                (host.groupId === groupId || (!host.groupId && groupId === DEFAULT_GROUP_ID))
-            ),
-            eventType,
-            routingFormResponse,
-            meetingStartTime: new Date(reqBody.start),
-          });
-          if (!newLuckyUser) {
-            break; // prevent infinite loop
-          }
-          if (
-            input.bookingData.isFirstRecurringSlot &&
-            eventType.schedulingType === SchedulingType.ROUND_ROBIN &&
-            input.bookingData.numSlotsToCheckForAvailability &&
-            input.bookingData.allRecurringDates
-          ) {
-            // for recurring round robin events check if lucky user is available for next slots
-            try {
-              for (
-                let i = 0;
-                i < input.bookingData.allRecurringDates.length &&
-                i < input.bookingData.numSlotsToCheckForAvailability;
-                i++
-              ) {
-                const start = input.bookingData.allRecurringDates[i].start;
-                const end = input.bookingData.allRecurringDates[i].end;
-
-                if (!skipAvailabilityCheck) {
-                  await ensureAvailableUsers(
-                    { ...eventTypeWithUsers, users: [newLuckyUser] },
-                    {
-                      dateFrom: dayjs(start).tz(reqBody.timeZone).format(),
-                      dateTo: dayjs(end).tz(reqBody.timeZone).format(),
-                      timeZone: reqBody.timeZone,
-                      originalRescheduledBooking,
-                    },
-                    tracingLogger,
-                    shouldServeCache
-                  );
-                }
-              }
-              // if no error, then lucky user is available for the next slots
-              luckyUsers.push(newLuckyUser);
-              luckUserFound = true;
-            } catch {
-              notAvailableLuckyUsers.push(newLuckyUser);
-              tracingLogger.info(
-                `Round robin host ${newLuckyUser.name} not available for first two slots. Trying to find another host.`
-              );
-            }
-          } else {
-            luckyUsers.push(newLuckyUser);
-            luckUserFound = true;
-          }
-        }
-      }
-
-      // ALL fixed users must be available
-      if (fixedUserPool.length !== users.filter((user) => user.isFixed).length) {
-        throw new Error(ErrorCode.FixedHostsUnavailableForBooking);
-      }
-
-      const roundRobinHosts = eventType.hosts.filter((host) => !host.isFixed);
-
-      const hostGroups = groupHostsByGroupId({
-        hosts: roundRobinHosts,
-        hostGroups: eventType.hostGroups,
-      });
-
-      // Filter out host groups that have no hosts in them
-      const nonEmptyHostGroups = Object.fromEntries(
-        Object.entries(hostGroups).filter(([, hosts]) => hosts.length > 0)
-      );
-      // If there are RR hosts, we need to find a lucky user
-      if (
-        [...qualifiedRRUsers, ...additionalFallbackRRUsers].length > 0 &&
-        luckyUsers.length !== (Object.keys(nonEmptyHostGroups).length || 1)
-      ) {
-        throw new Error(ErrorCode.RoundRobinHostsUnavailableForBooking);
-      }
-
-      // Pushing fixed user before the luckyUser guarantees the (first) fixed user as the organizer.
-      users = [...fixedUserPool, ...luckyUsers];
-      luckyUserResponse = { luckyUsers: luckyUsers.map((u) => u.id) };
-      troubleshooterData = {
-        ...troubleshooterData,
-        luckyUsers: luckyUsers.map((u) => u.id),
-        fixedUsers: fixedUserPool.map((u) => u.id),
-        luckyUserPool: Object.values(luckyUserPools)
-          .flat()
-          .map((u) => u.id),
-      };
-    } else if (
-      input.bookingData.allRecurringDates &&
-      eventType.schedulingType === SchedulingType.ROUND_ROBIN
-    ) {
-      // all recurring slots except the first one
-      const luckyUsersFromFirstBooking = luckyUsers
-        ? eventTypeWithUsers.users.filter((user) => luckyUsers.find((luckyUserId) => luckyUserId === user.id))
-        : [];
-      const fixedHosts = eventTypeWithUsers.users.filter((user: IsFixedAwareUser) => user.isFixed);
-      users = [...fixedHosts, ...luckyUsersFromFirstBooking];
-      troubleshooterData = {
-        ...troubleshooterData,
-        luckyUsersFromFirstBooking: luckyUsersFromFirstBooking.map((u) => u.id),
-        fixedUsers: fixedHosts.map((u) => u.id),
-      };
-    }
-  }
-
-  if (users.length === 0 && eventType.schedulingType === SchedulingType.ROUND_ROBIN) {
-    tracingLogger.error(`No available users found for round robin event.`);
-    throw new Error(ErrorCode.RoundRobinHostsUnavailableForBooking);
-  }
+  const hostSelection = await selectBookingHosts({
+    eventType,
+    users: seatedBookingState.users,
+    qualifiedRRUsers,
+    additionalFallbackRRUsers,
+    fixedUsers,
+    isFirstSeat: seatedBookingState.isFirstSeat,
+    recurringCount,
+    recurringBookingData: input.bookingData,
+    luckyUserIdsFromFirstBooking: luckyUsers,
+    startTime: reqBody.start,
+    endTime: reqBody.end,
+    timeZone: reqBody.timeZone,
+    originalRescheduledBooking,
+    skipAvailabilityCheck,
+    routingFormResponse,
+    luckyUserService: deps.luckyUserService,
+    logger: tracingLogger,
+  });
+  users = hostSelection.users;
+  const { availableUsers, luckyUserResponse } = hostSelection;
+  troubleshooterData = { ...troubleshooterData, ...hostSelection.troubleshooterData };
 
   // If the team member is requested then they should be the organizer
-  const organizerUser = reqBody.teamMemberEmail
-    ? users.find((user) => user.email === reqBody.teamMemberEmail) ?? users[0]
-    : users[0];
+  const organizerUser = resolveOrganizerUser(users, reqBody.teamMemberEmail);
 
   const tOrganizer = await getTranslation(organizerUser?.locale ?? "en", "common");
   const allCredentials = await getAllCredentialsIncludeServiceAccountKey(organizerUser, eventType);
 
-  // If the Organizer himself is rescheduling, the booker should be sent the communication in his timezone and locale.
-  const attendeeInfoOnReschedule =
-    userReschedulingIsOwner && originalRescheduledBooking
-      ? originalRescheduledBooking.attendees.find((attendee) => attendee.email === bookerEmail)
-      : null;
-
-  const attendeeLanguage = attendeeInfoOnReschedule ? attendeeInfoOnReschedule.locale : language;
-  const attendeeTimezone = attendeeInfoOnReschedule ? attendeeInfoOnReschedule.timeZone : reqBody.timeZone;
+  const { attendeeLanguage, attendeeTimezone } = getAttendeeLocaleOnReschedule({
+    userReschedulingIsOwner,
+    originalRescheduledBookingAttendees: originalRescheduledBooking?.attendees,
+    bookerEmail,
+    language,
+    timeZone: reqBody.timeZone,
+  });
 
   const tAttendees = await getTranslation(attendeeLanguage ?? "en", "common");
 
   const isManagedEventType = !!eventType.parentId;
 
-  // If location passed is empty , use default location of event
-  // If location of event is not set , use host default
-  if (locationBodyString.trim().length == 0) {
-    if (eventType.locations.length > 0) {
-      locationBodyString = eventType.locations[0].type;
-    } else {
-      locationBodyString = OrganizerDefaultConferencingAppType;
-    }
-  }
+  ({ locationBodyString, organizerOrFirstDynamicGroupMemberDefaultLocationUrl } = resolveBookingLocationType({
+    locationBodyString,
+    organizerOrFirstDynamicGroupMemberDefaultLocationUrl,
+    eventTypeLocations: eventType.locations,
+    firstUserCredentials: firstUser.credentials,
+    organizerMetadata: organizerUser.metadata,
+    useOrganizerAppLink: isManagedEventType || isTeamEventType,
+  }));
 
-  const organizationDefaultLocation = getFirstDelegationConferencingCredentialAppLocation({
-    credentials: firstUser.credentials,
+  const { invitee, guests } = await buildBookingAttendees({
+    booker: { email: bookerEmail, fullName, phoneNumber: bookerPhoneNumber, name: bookerName },
+    attendeeTimezone,
+    attendeeLanguage,
+    tAttendees,
+    tGuests,
+    reqGuests,
+    isTeamEventType,
+    hostEmails: users.map((user) => user.email),
+    userRepository: deps.userRepository,
+    logger: tracingLogger,
   });
-
-  // use host default
-  if (locationBodyString == OrganizerDefaultConferencingAppType) {
-    const metadataParseResult = userMetadataSchema.safeParse(organizerUser.metadata);
-    const organizerMetadata = metadataParseResult.success ? metadataParseResult.data : undefined;
-    if (organizerMetadata?.defaultConferencingApp?.appSlug) {
-      const app = getAppFromSlug(organizerMetadata?.defaultConferencingApp?.appSlug);
-      locationBodyString = app?.appData?.location?.type || locationBodyString;
-      if (isManagedEventType || isTeamEventType) {
-        organizerOrFirstDynamicGroupMemberDefaultLocationUrl =
-          organizerMetadata?.defaultConferencingApp?.appLink;
-      }
-    } else if (organizationDefaultLocation) {
-      locationBodyString = organizationDefaultLocation;
-    } else {
-      locationBodyString = "integrations:daily";
-    }
-  }
-
-  const invitee: Invitee = [
-    {
-      email: bookerEmail,
-      name: fullName,
-      phoneNumber: bookerPhoneNumber,
-      firstName: (typeof bookerName === "object" && bookerName.firstName) || "",
-      lastName: (typeof bookerName === "object" && bookerName.lastName) || "",
-      timeZone: attendeeTimezone,
-      language: { translate: tAttendees, locale: attendeeLanguage ?? "en" },
-    },
-  ];
-
-  const blacklistedGuestEmails = process.env.BLACKLISTED_GUEST_EMAILS
-    ? process.env.BLACKLISTED_GUEST_EMAILS.split(",")
-    : [];
-
-  const guestEmails = (reqGuests || []).map((email) => extractBaseEmail(email).toLowerCase());
-  const guestUsers = await deps.userRepository.findManyByEmailsWithEmailVerificationSettings({
-    emails: guestEmails,
-  });
-
-  const emailToRequiresVerification = new Map<string, boolean>();
-  for (const user of guestUsers) {
-    const matchedBase = extractBaseEmail(user.matchedEmail ?? user.email).toLowerCase();
-    emailToRequiresVerification.set(matchedBase, user.requiresBookerEmailVerification === true);
-  }
-
-  const guestsRemoved: string[] = [];
-  const guests = (reqGuests || []).reduce((guestArray, guest) => {
-    const baseGuestEmail = extractBaseEmail(guest).toLowerCase();
-
-    if (blacklistedGuestEmails.some((e) => e.toLowerCase() === baseGuestEmail)) {
-      guestsRemoved.push(guest);
-      return guestArray;
-    }
-
-    if (emailToRequiresVerification.get(baseGuestEmail)) {
-      guestsRemoved.push(guest);
-      return guestArray;
-    }
-
-    // If it's a team event, remove the team member from guests
-    if (isTeamEventType && users.some((user) => user.email === guest)) {
-      return guestArray;
-    }
-    guestArray.push({
-      email: guest,
-      name: "",
-      firstName: "",
-      lastName: "",
-      timeZone: attendeeTimezone,
-      language: { translate: tGuests, locale: "en" },
-    });
-    return guestArray;
-  }, [] as Invitee);
-
-  if (guestsRemoved.length > 0) {
-    tracingLogger.info("Removed guests from the booking", guestsRemoved);
-  }
 
   const seed = `${organizerUser.username}:${dayjs(reqBody.start).utc().format()}:${new Date().getTime()}`;
   const uid = translator.fromUUID(uuidv5(seed, uuidv5.URL));
@@ -1376,9 +791,9 @@ async function handler(
   // This ensures that createMeeting isn't called for static video apps as bookingLocation becomes just a regular value for them.
   const { bookingLocation, conferenceCredentialId } = organizerOrFirstDynamicGroupMemberDefaultLocationUrl
     ? {
-      bookingLocation: organizerOrFirstDynamicGroupMemberDefaultLocationUrl,
-      conferenceCredentialId: undefined,
-    }
+        bookingLocation: organizerOrFirstDynamicGroupMemberDefaultLocationUrl,
+        conferenceCredentialId: undefined,
+      }
     : getLocationValueForDB(locationBodyString, eventType.locations);
 
   tracingLogger.info("locationBodyString", locationBodyString);
@@ -1501,7 +916,7 @@ async function handler(
       platformBookingUrl,
     })
     .withOrganization(organizerOrganizationId)
-    .withHashedLink(hasHashedBookingLink ? reqBody.hashedLink ?? null : null)
+    .withHashedLink(hasHashedBookingLink ? (reqBody.hashedLink ?? null) : null)
     .build();
 
   if (!builtEvt) {
@@ -1794,9 +1209,6 @@ async function handler(
     );
   }
 
-  let results: EventResult<AdditionalInformation & { url?: string; iCalUID?: string }>[] = [];
-  let referencesToCreate: PartialReference[] = [];
-
   let booking: CreatedBooking | null = null;
 
   tracingLogger.debug(
@@ -1810,11 +1222,11 @@ async function handler(
     })
   );
 
-  let assignmentReason: { reasonEnum: AssignmentReasonEnum; reasonString: string } | undefined;
+  let assignmentReason: AssignmentReason | undefined;
 
-  try {
-    if (!isDryRun) {
-      booking = await createBooking({
+  if (!isDryRun) {
+    ({ booking, evt, assignmentReason } = await persistBooking({
+      createBookingParams: {
         uid,
         rescheduledBy: reqBody.rescheduledBy,
         routingFormResponseId: routingFormResponseId,
@@ -1842,104 +1254,30 @@ async function handler(
         originalRescheduledBooking,
         creationSource: input.bookingData.creationSource,
         tracking: reqBody.tracking,
-      });
-
-      if (booking?.userId) {
-        const usersRepository = new UsersRepository();
-        await usersRepository.updateLastActiveAt(booking.userId);
-        const organizerUserAvailability = availableUsers.find((user) => user.id === booking?.userId);
-
-        criticalLogger.info(`Booking created`, {
-          bookingUid: booking.uid,
-          selectedCalendarIds: organizerUser.allSelectedCalendars?.map((c) => c.id) ?? [],
-          availabilitySnapshot: organizerUserAvailability?.availabilityData
-            ? formatAvailabilitySnapshot(organizerUserAvailability.availabilityData)
-            : null,
-        });
-      }
-
-      // If it's a round robin event, record the reason for the host assignment
-      if (eventType.schedulingType === SchedulingType.ROUND_ROBIN) {
-        if (reqBody.crmOwnerRecordType && reqBody.crmAppSlug && contactOwnerEmail && routingFormResponseId) {
-          assignmentReason = await AssignmentReasonRecorder.CRMOwnership({
-            bookingId: booking.id,
-            crmAppSlug: reqBody.crmAppSlug,
-            teamMemberEmail: contactOwnerEmail,
-            recordType: reqBody.crmOwnerRecordType,
-            routingFormResponseId,
-            recordId: crmRecordId,
-          });
-        } else if (routingFormResponseId && teamId) {
-          assignmentReason = await AssignmentReasonRecorder.routingFormRoute({
-            bookingId: booking.id,
-            routingFormResponseId,
-            organizerId: organizerUser.id,
-            teamId,
-            isRerouting: !!reroutingFormResponses,
-            reroutedByEmail: reqBody.rescheduledBy,
-          });
-        }
-      }
-
-      const updatedEvtWithUid = CalendarEventBuilder.fromEvent(evt)
-        ?.withUid(booking.uid ?? null)
-        .build();
-
-      if (!updatedEvtWithUid) {
-        throw new HttpError({
-          statusCode: 400,
-          message: "Failed to build event with UID due to missing required fields",
-        });
-      }
-
-      evt = updatedEvtWithUid;
-
-      const updatedEvtWithPassword = CalendarEventBuilder.fromEvent(evt)
-        ?.withOneTimePassword(booking.oneTimePassword ?? null)
-        .build();
-
-      if (!updatedEvtWithPassword) {
-        throw new HttpError({
-          statusCode: 400,
-          message: "Failed to build event with one-time password due to missing required fields",
-        });
-      }
-
-      evt = updatedEvtWithPassword;
-
-      if (booking && booking.id && eventType.seatsPerTimeSlot) {
-        const currentAttendee = booking.attendees.find(
-          (attendee) =>
-            attendee.email === bookingData.responses.email ||
-            (bookingData.responses.attendeePhoneNumber &&
-              attendee.phoneNumber === bookingData.responses.attendeePhoneNumber)
-        );
-
-        // Save description to bookingSeat
-        const uniqueAttendeeId = uuid();
-        await deps.prismaClient.bookingSeat.create({
-          data: {
-            referenceUid: uniqueAttendeeId,
-            data: {
-              description: additionalNotes,
-              responses,
-            },
-            metadata: reqBody.metadata,
-            booking: {
-              connect: {
-                id: booking.id,
-              },
-            },
-            attendee: {
-              connect: {
-                id: currentAttendee?.id,
-              },
-            },
-          },
-        });
-        evt.attendeeSeatId = uniqueAttendeeId;
-      }
-    } else {
+      },
+      prismaClient: deps.prismaClient,
+      availableUsers,
+      organizerSelectedCalendars: organizerUser.allSelectedCalendars,
+      assignmentReason: {
+        schedulingType: eventType.schedulingType,
+        crmOwnerRecordType: reqBody.crmOwnerRecordType,
+        crmAppSlug: reqBody.crmAppSlug,
+        contactOwnerEmail,
+        routingFormResponseId,
+        crmRecordId,
+        teamId,
+        organizerUserId: organizerUser.id,
+        isRerouting: !!reroutingFormResponses,
+        rescheduledBy: reqBody.rescheduledBy,
+      },
+      seat: eventType.seatsPerTimeSlot
+        ? { bookerResponses: bookingData.responses, additionalNotes, responses, metadata: reqBody.metadata }
+        : null,
+      eventTypeId,
+      logger: tracingLogger,
+    }));
+  } else {
+    try {
       const { booking: dryRunBooking, troubleshooterData: _troubleshooterData } = buildDryRunBooking({
         eventTypeId,
         organizerUser,
@@ -1957,375 +1295,51 @@ async function handler(
         ...troubleshooterData,
         ..._troubleshooterData,
       };
+    } catch (_err) {
+      rethrowBookingSaveError(_err, eventTypeId, tracingLogger);
     }
-  } catch (_err) {
-    const err = getServerErrorFromUnknown(_err);
-    tracingLogger.error(`Booking ${eventTypeId} failed`, "Error when saving booking to db", err.message);
-    if (err.cause && typeof err.cause === "object" && "code" in err.cause && err.cause.code === "P2002") {
-      throw new HttpError({
-        statusCode: 409,
-        message: ErrorCode.BookingConflict,
-      });
-    }
-    throw err;
   }
 
-  // After polling videoBusyTimes, credentials might have been changed due to refreshment, so query them again.
-  const credentials = await refreshCredentials(allCredentials);
-  const apps = eventTypeAppMetadataOptionalSchema.parse(eventType?.metadata?.apps);
-  const eventManager =
-    !isDryRun && !skipCalendarSyncTaskCreation
-      ? new EventManager({ ...organizerUser, credentials }, apps)
-      : buildDryRunEventManager();
-
-  let videoCallUrl;
-
-  // this is the actual rescheduling logic
-  if (!eventType.seatsPerTimeSlot && originalRescheduledBooking?.uid) {
-    tracingLogger.silly("Rescheduling booking", originalRescheduledBooking.uid);
-    // cancel workflow reminders from previous rescheduled booking
-    await WorkflowRepository.deleteAllWorkflowReminders(originalRescheduledBooking.workflowReminders);
-
-    evt = addVideoCallDataToEvent(originalRescheduledBooking.references, evt);
-    evt.rescheduledBy = reqBody.rescheduledBy;
-
-    // If organizer is changed in RR event then we need to delete the previous host destination calendar events
-    const previousHostDestinationCalendar = originalRescheduledBooking?.destinationCalendar
-      ? [originalRescheduledBooking?.destinationCalendar]
-      : [];
-
-    if (changedOrganizer) {
-      // location might changed and will be new created in eventManager.create (organizer default location)
-      evt.videoCallData = undefined;
-      // To prevent "The requested identifier already exists" error while updating event, we need to remove iCalUID
-      evt.iCalUID = undefined;
-      evt.hasOrganizerChanged = true;
-    }
-
-    if (changedOrganizer && originalRescheduledBooking?.user) {
-      const originalHostCredentials = await getAllCredentialsIncludeServiceAccountKey(
-        originalRescheduledBooking.user,
-        eventType
-      );
-      const refreshedOriginalHostCredentials = await refreshCredentials(originalHostCredentials);
-
-      // Create EventManager with original host's credentials for deletion operations
-      const originalHostEventManager = new EventManager(
-        { ...originalRescheduledBooking.user, credentials: refreshedOriginalHostCredentials },
-        apps
-      );
-      tracingLogger.debug("RescheduleOrganizerChanged: Deleting Event and Meeting for previous booking");
-      // Create deletion event with original host's organizer info and original booking properties
-      const deletionEvent = {
-        ...evt,
-        organizer: {
-          id: originalRescheduledBooking.user.id,
-          name: originalRescheduledBooking.user.name || "",
-          email: originalRescheduledBooking.user.email,
-          username: originalRescheduledBooking.user.username || undefined,
-          timeZone: originalRescheduledBooking.user.timeZone,
-          language: { translate: tOrganizer, locale: originalRescheduledBooking.user.locale ?? "en" },
-          timeFormat: getTimeFormatStringFromUserTimeFormat(originalRescheduledBooking.user.timeFormat),
-        },
-        destinationCalendar: previousHostDestinationCalendar,
-        // Override with original booking properties used by deletion operations
-        startTime: originalRescheduledBooking.startTime.toISOString(),
-        endTime: originalRescheduledBooking.endTime.toISOString(),
-        uid: originalRescheduledBooking.uid,
-        location: originalRescheduledBooking.location,
-        responses: originalRescheduledBooking.responses
-          ? (originalRescheduledBooking.responses as CalEventResponses)
-          : evt.responses,
-      };
-
-      if (!skipCalendarSyncTaskCreation) {
-        await originalHostEventManager.deleteEventsAndMeetings({
-          event: deletionEvent,
-          bookingReferences: originalRescheduledBooking.references,
-        });
-      }
-    }
-    const updateManager = !skipCalendarSyncTaskCreation
-      ? await eventManager.reschedule(
-        evt,
-        originalRescheduledBooking.uid,
-        undefined,
-        changedOrganizer,
-        previousHostDestinationCalendar,
-        isBookingRequestedReschedule,
-        skipDeleteEventsAndMeetings
-      )
-      : placeholderCreatedEvent;
-    // This gets overridden when updating the event - to check if notes have been hidden or not. We just reset this back
-    // to the default description when we are sending the emails.
-    evt.description = eventType.description ?? evt.description;
-
-    results = updateManager.results;
-    referencesToCreate = updateManager.referencesToCreate;
-
-    videoCallUrl = evt.videoCallData && evt.videoCallData.url ? evt.videoCallData.url : null;
-
-    // This gets overridden when creating the event - to check if notes have been hidden or not. We just reset this back
-    // to the default description when we are sending the emails.
-    evt.description = eventType.description;
-
-    const { metadata: videoMetadata, videoCallUrl: _videoCallUrl } = getVideoCallDetails({
-      results,
-    });
-
-    let metadata: AdditionalInformation = {};
-    metadata = videoMetadata;
-    videoCallUrl = _videoCallUrl;
-
-    const isThereAnIntegrationError = results && results.some((res) => !res.success);
-
-    if (isThereAnIntegrationError) {
-      const error = {
-        errorCode: "BookingReschedulingMeetingFailed",
-        message: "Booking Rescheduling failed",
-      };
-
-      tracingLogger.error(
-        `EventManager.reschedule failure in some of the integrations ${organizerUser.username}`,
-        safeStringify({ error, results })
-      );
-    } else {
-      if (results.length) {
-        // Handle Google Meet results
-        // We use the original booking location since the evt location changes to daily
-        if (bookingLocation === MeetLocationType) {
-          const googleMeetResult = {
-            appName: GoogleMeetMetadata.name,
-            type: "conferencing",
-            uid: results[0].uid,
-            originalEvent: results[0].originalEvent,
-          };
-
-          // Find index of google_calendar inside createManager.referencesToCreate
-          const googleCalIndex = updateManager.referencesToCreate.findIndex(
-            (ref) => ref.type === "google_calendar"
-          );
-          const googleCalResult = results[googleCalIndex];
-
-          if (!googleCalResult) {
-            tracingLogger.warn("Google Calendar not installed but using Google Meet as location");
-            results.push({
-              ...googleMeetResult,
-              success: false,
-              calWarnings: [tOrganizer("google_meet_warning")],
-            });
-          }
-
-          const googleHangoutLink = Array.isArray(googleCalResult?.updatedEvent)
-            ? googleCalResult.updatedEvent[0]?.hangoutLink
-            : googleCalResult?.updatedEvent?.hangoutLink ?? googleCalResult?.createdEvent?.hangoutLink;
-
-          if (googleHangoutLink) {
-            results.push({
-              ...googleMeetResult,
-              success: true,
-            });
-
-            // Add google_meet to referencesToCreate in the same index as google_calendar
-            updateManager.referencesToCreate[googleCalIndex] = {
-              ...updateManager.referencesToCreate[googleCalIndex],
-              meetingUrl: googleHangoutLink,
-            };
-
-            // Also create a new referenceToCreate with type video for google_meet
-            updateManager.referencesToCreate.push({
-              type: "google_meet_video",
-              meetingUrl: googleHangoutLink,
-              uid: googleCalResult.uid,
-              credentialId: updateManager.referencesToCreate[googleCalIndex].credentialId,
-            });
-          } else if (googleCalResult && !googleHangoutLink) {
-            results.push({
-              ...googleMeetResult,
-              success: false,
-            });
-          }
-        }
-        const createdOrUpdatedEvent = Array.isArray(results[0]?.updatedEvent)
-          ? results[0]?.updatedEvent[0]
-          : results[0]?.updatedEvent ?? results[0]?.createdEvent;
-        metadata.hangoutLink = createdOrUpdatedEvent?.hangoutLink;
-        metadata.conferenceData = createdOrUpdatedEvent?.conferenceData;
-        metadata.entryPoints = createdOrUpdatedEvent?.entryPoints;
-        evt.appsStatus = handleAppsStatus(results, booking, reqAppsStatus);
-        videoCallUrl =
-          metadata.hangoutLink ||
-          createdOrUpdatedEvent?.url ||
-          organizerOrFirstDynamicGroupMemberDefaultLocationUrl ||
-          getVideoCallUrlFromCalEvent(evt) ||
-          videoCallUrl;
-      }
-
-      const calendarResult = results.find((result) => result.type.includes("_calendar"));
-
-      evt.iCalUID = Array.isArray(calendarResult?.updatedEvent)
-        ? calendarResult?.updatedEvent[0]?.iCalUID
-        : calendarResult?.updatedEvent?.iCalUID || undefined;
-    }
-
-    evt.appsStatus = handleAppsStatus(results, booking, reqAppsStatus);
-
-    if (!noEmail && isConfirmedByDefault && !isDryRun) {
-      await emailsAndSmsHandler.send({
-        action: BookingActionMap.rescheduled,
-        data: {
-          evt,
-          eventType,
-          additionalInformation: metadata,
-          additionalNotes,
-          iCalUID,
-          originalRescheduledBooking,
-          rescheduleReason,
-          isRescheduledByBooker: reqBody.rescheduledBy === bookerEmail,
-          users,
-          changedOrganizer,
-        },
-      });
-      bookingEmailsAndSmsTaskerAction = BookingActionMap.rescheduled;
-    }
-    // If it's not a reschedule, doesn't require confirmation and there's no price,
-    // Create a booking
-  } else if (isConfirmedByDefault) {
-    // Use EventManager to conditionally use all needed integrations.
-    const createManager =
-      areCalendarEventsEnabled && !skipCalendarSyncTaskCreation
-        ? await eventManager.create(evt)
-        : placeholderCreatedEvent;
-    if (evt.location) {
-      booking.location = evt.location;
-    }
-    // This gets overridden when creating the event - to check if notes have been hidden or not. We just reset this back
-    // to the default description when we are sending the emails.
-    evt.description = eventType.description;
-
-    results = createManager.results;
-    referencesToCreate = createManager.referencesToCreate;
-    videoCallUrl = evt.videoCallData && evt.videoCallData.url ? evt.videoCallData.url : null;
-
-    if (results.length > 0 && results.every((res) => !res.success)) {
-      const error = {
-        errorCode: "BookingCreatingMeetingFailed",
-        message: "Booking failed",
-      };
-
-      tracingLogger.error(
-        `EventManager.create failure in some of the integrations ${organizerUser.username}`,
-        safeStringify({ error, results })
-      );
-    } else {
-      const additionalInformation: AdditionalInformation = {};
-
-      if (results.length) {
-        // Handle Google Meet results
-        // We use the original booking location since the evt location changes to daily
-        if (bookingLocation === MeetLocationType) {
-          const googleMeetResult = {
-            appName: GoogleMeetMetadata.name,
-            type: "conferencing",
-            uid: results[0].uid,
-            originalEvent: results[0].originalEvent,
-          };
-
-          // Find index of google_calendar inside createManager.referencesToCreate
-          const googleCalIndex = createManager.referencesToCreate.findIndex(
-            (ref) => ref.type === "google_calendar"
-          );
-          const googleCalResult = results[googleCalIndex];
-
-          if (!googleCalResult) {
-            tracingLogger.warn("Google Calendar not installed but using Google Meet as location");
-            results.push({
-              ...googleMeetResult,
-              success: false,
-              calWarnings: [tOrganizer("google_meet_warning")],
-            });
-          }
-
-          if (googleCalResult?.createdEvent?.hangoutLink) {
-            results.push({
-              ...googleMeetResult,
-              success: true,
-            });
-
-            // Add google_meet to referencesToCreate in the same index as google_calendar
-            createManager.referencesToCreate[googleCalIndex] = {
-              ...createManager.referencesToCreate[googleCalIndex],
-              meetingUrl: googleCalResult.createdEvent.hangoutLink,
-            };
-
-            // Also create a new referenceToCreate with type video for google_meet
-            createManager.referencesToCreate.push({
-              type: "google_meet_video",
-              meetingUrl: googleCalResult.createdEvent.hangoutLink,
-              uid: googleCalResult.uid,
-              credentialId: createManager.referencesToCreate[googleCalIndex].credentialId,
-            });
-          } else if (googleCalResult && !googleCalResult.createdEvent?.hangoutLink) {
-            results.push({
-              ...googleMeetResult,
-              success: false,
-            });
-          }
-        }
-        // TODO: Handle created event metadata more elegantly
-        additionalInformation.hangoutLink = results[0].createdEvent?.hangoutLink;
-        additionalInformation.conferenceData = results[0].createdEvent?.conferenceData;
-        additionalInformation.entryPoints = results[0].createdEvent?.entryPoints;
-        evt.appsStatus = handleAppsStatus(results, booking, reqAppsStatus);
-        videoCallUrl =
-          additionalInformation.hangoutLink ||
-          organizerOrFirstDynamicGroupMemberDefaultLocationUrl ||
-          videoCallUrl;
-
-        if (!isDryRun && evt.iCalUID !== booking.iCalUID) {
-          // The eventManager could change the iCalUID. At this point we can update the DB record
-          await deps.prismaClient.booking.update({
-            where: {
-              id: booking.id,
-            },
-            data: {
-              iCalUID: evt.iCalUID || booking.iCalUID,
-            },
-          });
-        }
-      }
-      if (!noEmail) {
-        if (!isDryRun && !(eventType.seatsPerTimeSlot && rescheduleUid)) {
-          await emailsAndSmsHandler.send({
-            action: BookingActionMap.confirmed,
-            data: {
-              eventType: {
-                metadata: eventType.metadata,
-                schedulingType: eventType.schedulingType,
-              },
-              eventNameObject,
-              workflows,
-              evt,
-              additionalInformation,
-              additionalNotes,
-              customInputs,
-            },
-          });
-          bookingEmailsAndSmsTaskerAction = BookingActionMap.confirmed;
-        }
-      }
-    }
-  } else {
-    // If isConfirmedByDefault is false, then booking can't be considered ACCEPTED and thus EventManager has no role to play. Booking is created as PENDING
-    tracingLogger.debug(
-      `EventManager doesn't need to create or reschedule event for booking ${organizerUser.username}`,
-      safeStringify({
-        calEvent: getPiiFreeCalendarEvent(evt),
-        isConfirmedByDefault,
-        paymentValue: paymentAppData.price,
-      })
-    );
-  }
+  const calendarSync = await syncBookingCalendarEvents({
+    evt,
+    booking,
+    eventType,
+    organizerUser,
+    originalRescheduledBooking,
+    allCredentials,
+    isDryRun,
+    skipCalendarSyncTaskCreation,
+    areCalendarEventsEnabled,
+    isConfirmedByDefault,
+    noEmail,
+    rescheduleUid,
+    rescheduledBy: reqBody.rescheduledBy,
+    changedOrganizer,
+    skipDeleteEventsAndMeetings,
+    isBookingRequestedReschedule,
+    bookingLocation,
+    organizerDefaultLocationUrl: organizerOrFirstDynamicGroupMemberDefaultLocationUrl,
+    reqAppsStatus,
+    paymentPrice: paymentAppData.price,
+    tOrganizer,
+    emailsAndSmsHandler,
+    emailData: {
+      additionalNotes,
+      iCalUID,
+      rescheduleReason,
+      isRescheduledByBooker: reqBody.rescheduledBy === bookerEmail,
+      users,
+      eventNameObject,
+      workflows,
+      customInputs,
+    },
+    prismaClient: deps.prismaClient,
+    logger: tracingLogger,
+  });
+  evt = calendarSync.evt;
+  const { referencesToCreate } = calendarSync;
+  let { videoCallUrl } = calendarSync;
+  if (calendarSync.emailAction) bookingEmailsAndSmsTaskerAction = calendarSync.emailAction;
 
   const bookingRequiresPayment =
     !Number.isNaN(paymentAppData.price) &&
@@ -2333,21 +1347,20 @@ async function handler(
     !originalRescheduledBooking?.paid &&
     !!booking;
 
-  if (!isConfirmedByDefault && noEmail !== true && !bookingRequiresPayment) {
-    tracingLogger.debug(
-      `Emails: Booking ${organizerUser.username} requires confirmation, sending request emails`,
-      safeStringify({
-        calEvent: getPiiFreeCalendarEvent(evt),
-      })
-    );
-    if (!isDryRun) {
-      await emailsAndSmsHandler.send({
-        action: BookingActionMap.requested,
-        data: { evt, attendees: attendeesList, eventType, additionalNotes },
-      });
-      bookingEmailsAndSmsTaskerAction = BookingActionMap.requested;
-    }
-  }
+  const requestedEmailAction = await sendBookingRequestedEmails({
+    evt,
+    eventType,
+    attendees: attendeesList,
+    additionalNotes,
+    organizerUsername: organizerUser.username,
+    isConfirmedByDefault,
+    noEmail,
+    bookingRequiresPayment,
+    isDryRun,
+    emailsAndSmsHandler,
+    logger: tracingLogger,
+  });
+  if (requestedEmailAction) bookingEmailsAndSmsTaskerAction = requestedEmailAction;
 
   if (booking.location?.startsWith("http")) {
     videoCallUrl = booking.location;
@@ -2355,197 +1368,60 @@ async function handler(
 
   const metadata = videoCallUrl
     ? {
-      videoCallUrl: getVideoCallUrlFromCalEvent(evt) || videoCallUrl,
-    }
+        videoCallUrl: getVideoCallUrlFromCalEvent(evt) || videoCallUrl,
+      }
     : undefined;
 
-  const bookingCreatedPayload = buildBookingCreatedPayload({
+  await emitBookingAuditEvent({
     booking,
     organizerUserId: organizerUser.id,
     // FIXME: It looks like hasHashedBookingLink is set to true based on the value of hashedLink when sending the request. So, technically we could remove hasHashedBookingLink usage completely
-    hashedLink: hasHashedBookingLink ? reqBody.hashedLink ?? null : null,
+    hashedLink: hasHashedBookingLink ? (reqBody.hashedLink ?? null) : null,
     isDryRun,
     organizationId: eventOrganizationId,
+    bookingEventHandler: deps.bookingEventHandler,
+    originalRescheduledBooking,
+    bookerEmail,
+    bookerName: fullName,
   });
 
-  const bookingEventHandler = deps.bookingEventHandler;
-  // TODO: Identify action source correctly
-  const actionSource = 'WEBAPP';
-  // TODO: We need to check session in booking flow and accordingly create USER actor if applicable.
-  const auditActor = makeGuestActor({ email: bookerEmail, name: fullName });
-
-  if (originalRescheduledBooking) {
-    const bookingRescheduledPayload: BookingRescheduledPayload = {
-      ...bookingCreatedPayload,
-      oldBooking: {
-        uid: originalRescheduledBooking.uid,
-        startTime: originalRescheduledBooking.startTime,
-        endTime: originalRescheduledBooking.endTime,
-      },
-    };
-    await bookingEventHandler.onBookingRescheduled({
-      payload: bookingRescheduledPayload,
-      actor: auditActor,
-      auditData: {
-        startTime: {
-          old: bookingRescheduledPayload.oldBooking?.startTime.toISOString() ?? null,
-          new: bookingRescheduledPayload.booking.startTime.toISOString(),
-        },
-        endTime: {
-          old: bookingRescheduledPayload.oldBooking?.endTime.toISOString() ?? null,
-          new: bookingRescheduledPayload.booking.endTime.toISOString(),
-        },
-        rescheduledToUid: {
-          old: null,
-          new: bookingRescheduledPayload.booking.uid,
-        },
-      },
-      source: actionSource,
-      operationId: null,
-    });
-  } else {
-    await bookingEventHandler.onBookingCreated({
-      payload: bookingCreatedPayload,
-      actor: auditActor,
-      auditData: {
-        startTime: bookingCreatedPayload.booking.startTime.getTime(),
-        endTime: bookingCreatedPayload.booking.endTime.getTime(),
-        status: bookingCreatedPayload.booking.status,
-      },
-      source: actionSource,
-      operationId: null,
-    });
-  }
-
-  const webhookData: EventPayloadType = {
-    ...evt,
-    ...eventTypeInfo,
-    bookingId: booking?.id,
-    rescheduleId: originalRescheduledBooking?.id || undefined,
+  const webhookData = buildBookingWebhookData({
+    evt,
+    eventTypeInfo,
+    booking,
+    originalRescheduledBooking,
     rescheduleUid,
-    rescheduleStartTime: originalRescheduledBooking?.startTime
-      ? dayjs(originalRescheduledBooking?.startTime).utc().format()
-      : undefined,
-    rescheduleEndTime: originalRescheduledBooking?.endTime
-      ? dayjs(originalRescheduledBooking?.endTime).utc().format()
-      : undefined,
-    metadata: { ...metadata, ...reqBody.metadata },
+    metadata,
+    reqBodyMetadata: reqBody.metadata,
     eventTypeId,
-    status: "ACCEPTED",
-    smsReminderNumber: booking?.smsReminderNumber || undefined,
     rescheduledBy: reqBody.rescheduledBy,
-    ...(assignmentReason ? { assignmentReason: [assignmentReason] } : {}),
-  };
+    assignmentReason,
+  });
 
   if (bookingRequiresPayment) {
-    tracingLogger.debug(`Booking ${organizerUser.username} requires payment`);
-    // Load credentials.app.categories
-    const credentialPaymentAppCategories = await deps.prismaClient.credential.findMany({
-      where: {
-        ...(paymentAppData.credentialId ? { id: paymentAppData.credentialId } : { userId: organizerUser.id }),
-        app: {
-          categories: {
-            hasSome: ["payment"],
-          },
-        },
-      },
-      select: {
-        key: true,
-        appId: true,
-        app: {
-          select: {
-            categories: true,
-            dirName: true,
-          },
-        },
-      },
-    });
-    const eventTypePaymentAppCredential = credentialPaymentAppCategories.find((credential) => {
-      return credential.appId === paymentAppData.appId;
-    });
-
-    if (!eventTypePaymentAppCredential) {
-      throw new HttpError({
-        statusCode: 400,
-        message: "Missing payment credentials",
-      });
-    }
-
-    // Convert type of eventTypePaymentAppCredential to appId: EventTypeAppList
-    if (!booking.user) booking.user = organizerUser;
-    const payment = await handlePayment({
-      evt,
-      selectedEventType: {
-        ...eventType,
-        metadata: eventType.metadata
-          ? {
-            ...eventType.metadata,
-            apps: eventType.metadata?.apps as Prisma.JsonValue,
-          }
-          : {},
-      },
-      paymentAppCredentials: eventTypePaymentAppCredential as IEventTypePaymentCredentialType,
+    const payment = await handleBookingPayment({
       booking,
+      evt,
+      eventType,
+      organizerUser,
+      paymentAppData,
+      prismaClient: deps.prismaClient,
       bookerName: fullName,
       bookerEmail,
       bookerPhoneNumber,
+      language,
       isDryRun,
-      bookingFields: eventType.bookingFields,
-      locale: language,
-    });
-    const subscriberOptionsPaymentInitiated: GetSubscriberOptions = {
-      userId: triggerForUser ? organizerUser.id : null,
-      eventTypeId,
-      triggerEvent: WebhookTriggerEvents.BOOKING_PAYMENT_INITIATED,
-      teamId,
-      orgId,
-      oAuthClientId: platformClientId,
-    };
-    await handleWebhookTrigger({
-      subscriberOptions: subscriberOptionsPaymentInitiated,
-      eventTrigger: WebhookTriggerEvents.BOOKING_PAYMENT_INITIATED,
-      webhookData: {
-        ...webhookData,
-        paymentId: payment?.id,
-      },
-      isDryRun,
-      traceContext,
-    });
-
-    try {
-      const calendarEventForWorkflow = {
-        ...evt,
+      webhook: { triggerForUser, eventTypeId, teamId, orgId, platformClientId, webhookData, traceContext },
+      workflow: {
+        workflows,
+        smsReminderNumber,
         rescheduleReason,
         metadata,
-        eventType: {
-          slug: eventType.slug,
-          schedulingType: eventType.schedulingType,
-          hosts: eventType.hosts,
-        },
         bookerUrl,
-      };
-
-      if (isNormalBookingOrFirstRecurringSlot) {
-        const creditService = new CreditService();
-
-        await WorkflowService.scheduleWorkflowsFilteredByTriggerEvent({
-          workflows,
-          smsReminderNumber: smsReminderNumber || null,
-          calendarEvent: calendarEventForWorkflow,
-          hideBranding: !!eventType.owner?.hideBranding,
-          seatReferenceUid: evt.attendeeSeatId,
-          isDryRun,
-          triggers: [WorkflowTriggerEvents.BOOKING_PAYMENT_INITIATED],
-          creditCheckFn: creditService.hasAvailableCredits.bind(creditService),
-        });
-      }
-    } catch (error) {
-      tracingLogger.error(
-        "Error while scheduling workflow reminders for booking payment initiated",
-        JSON.stringify({ error })
-      );
-    }
-
+        isNormalBookingOrFirstRecurringSlot,
+      },
+      logger: tracingLogger,
+    });
     // TODO: Refactor better so this booking object is not passed
     // all around and instead the individual fields are sent as args.
     const bookingResponse = {
@@ -2573,224 +1449,61 @@ async function handler(
 
   tracingLogger.debug(`Booking ${organizerUser.username} completed`);
 
-  // We are here so, booking doesn't require payment and booking is also created in DB already, through createBooking call
-  if (isConfirmedByDefault) {
-    const subscribersMeetingEnded = await getWebhooks(subscriberOptionsMeetingEnded);
-    const subscribersMeetingStarted = await getWebhooks(subscriberOptionsMeetingStarted);
-
-    const deleteWebhookScheduledTriggerPromises: Promise<unknown>[] = [];
-    const scheduleTriggerPromises = [];
-
-    if (rescheduleUid && originalRescheduledBooking) {
-      //delete all scheduled triggers for meeting ended and meeting started of booking
-      deleteWebhookScheduledTriggerPromises.push(
-        deleteWebhookScheduledTriggers({
-          booking: originalRescheduledBooking,
-          isDryRun,
-        })
-      );
-      deleteWebhookScheduledTriggerPromises.push(
-        cancelNoShowTasksForBooking({
-          bookingUid: originalRescheduledBooking.uid,
-        })
-      );
-    }
-
-    if (booking && booking.status === BookingStatus.ACCEPTED) {
-      const bookingWithCalEventResponses = {
-        ...booking,
-        responses: reqBody.calEventResponses,
-      };
-      for (const subscriber of subscribersMeetingEnded) {
-        scheduleTriggerPromises.push(
-          scheduleTrigger({
-            booking: bookingWithCalEventResponses,
-            subscriberUrl: subscriber.subscriberUrl,
-            subscriber,
-            triggerEvent: WebhookTriggerEvents.MEETING_ENDED,
-            isDryRun,
-          })
-        );
-      }
-
-      for (const subscriber of subscribersMeetingStarted) {
-        scheduleTriggerPromises.push(
-          scheduleTrigger({
-            booking: bookingWithCalEventResponses,
-            subscriberUrl: subscriber.subscriberUrl,
-            subscriber,
-            triggerEvent: WebhookTriggerEvents.MEETING_STARTED,
-            isDryRun,
-          })
-        );
-      }
-    }
-
-    const scheduledTriggerResults = await Promise.allSettled([
-      ...deleteWebhookScheduledTriggerPromises,
-      ...scheduleTriggerPromises,
-    ]);
-    const failures = scheduledTriggerResults.filter((result) => result.status === "rejected");
-
-    if (failures.length > 0) {
-      tracingLogger.error(
-        "Error while scheduling or canceling webhook triggers",
-        safeStringify({
-          errors: failures.map((f) => f.reason),
-        })
-      );
-    }
-
-    // Send Webhook call if hooked to BOOKING_CREATED & BOOKING_RESCHEDULED
-    await handleWebhookTrigger({
-      subscriberOptions,
-      eventTrigger,
-      webhookData,
-      isDryRun,
-      traceContext,
-    });
-  } else {
-    // if eventType requires confirmation we will trigger the BOOKING REQUESTED Webhook
-    const eventTrigger: WebhookTriggerEvents = WebhookTriggerEvents.BOOKING_REQUESTED;
-    subscriberOptions.triggerEvent = eventTrigger;
-    webhookData.status = "PENDING";
-    await handleWebhookTrigger({
-      subscriberOptions,
-      eventTrigger,
-      webhookData,
-      isDryRun,
-      traceContext,
-    });
-  }
+  await triggerBookingWebhooks({
+    booking,
+    originalRescheduledBooking,
+    rescheduleUid,
+    isConfirmedByDefault,
+    calEventResponses: reqBody.calEventResponses,
+    subscriberOptions,
+    subscriberOptionsMeetingEnded,
+    subscriberOptionsMeetingStarted,
+    eventTrigger,
+    webhookData,
+    isDryRun,
+    traceContext,
+    logger: tracingLogger,
+  });
 
   if (!booking) throw new HttpError({ statusCode: 400, message: "Booking failed" });
 
-  try {
-    if (!isDryRun) {
-      await deps.prismaClient.booking.update({
-        where: {
-          uid: booking.uid,
-        },
-        data: {
-          location: evt.location,
-          metadata: { ...(typeof booking.metadata === "object" && booking.metadata), ...metadata },
-          references: {
-            createMany: {
-              data: referencesToCreate,
-            },
-          },
-        },
-      });
-    }
-  } catch (error) {
-    tracingLogger.error("Error while creating booking references", JSON.stringify({ error }));
-  }
-
-  const evtWithMetadata = {
-    ...evt,
-    rescheduleReason,
+  await runPostBookingTasks({
+    booking,
+    evt,
+    eventType,
     metadata,
-    eventType: { slug: eventType.slug, schedulingType: eventType.schedulingType, hosts: eventType.hosts },
+    referencesToCreate,
+    rescheduleReason,
     bookerUrl,
-  };
-
-  if (!eventType.metadata?.disableStandardEmails?.all?.attendee) {
-    await scheduleMandatoryReminder({
-      evt: evtWithMetadata,
-      workflows,
-      requiresConfirmation: !isConfirmedByDefault,
-      hideBranding: !!eventType.owner?.hideBranding,
-      seatReferenceUid: evt.attendeeSeatId,
-      isPlatformNoEmail: noEmail && Boolean(platformClientId),
-      isDryRun,
-      traceContext,
-    });
-  }
-
-  try {
-    const creditService = new CreditService();
-
-    await WorkflowService.scheduleWorkflowsForNewBooking({
-      workflows,
-      smsReminderNumber: smsReminderNumber || null,
-      calendarEvent: evtWithMetadata,
-      hideBranding: !!eventType.owner?.hideBranding,
-      seatReferenceUid: evt.attendeeSeatId,
-      isDryRun,
-      isConfirmedByDefault,
-      isNormalBookingOrFirstRecurringSlot,
-      isRescheduleEvent: !!rescheduleUid,
-      creditCheckFn: creditService.hasAvailableCredits.bind(creditService),
-    });
-  } catch (error) {
-    tracingLogger.error("Error while scheduling workflow reminders", JSON.stringify({ error }));
-  }
-
-  try {
-    if (isConfirmedByDefault) {
-      await scheduleNoShowTriggers({
-        booking: {
-          startTime: booking.startTime,
-          id: booking.id,
-          location: booking.location,
-          uid: booking.uid,
-        },
-        triggerForUser,
-        organizerUser: { id: organizerUser.id },
-        eventTypeId,
-        teamId,
-        orgId,
-        isDryRun,
-      });
-    }
-  } catch (error) {
-    tracingLogger.error("Error while scheduling no show triggers", JSON.stringify({ error }));
-  }
-
-  if (!isDryRun) {
-    await handleAnalyticsEvents({
+    workflows,
+    smsReminderNumber,
+    isConfirmedByDefault,
+    isNormalBookingOrFirstRecurringSlot,
+    rescheduleUid,
+    noEmail,
+    isDryRun,
+    noShow: { triggerForUser, organizerUserId: organizerUser.id, eventTypeId, teamId, orgId },
+    analytics: {
       credentials: allCredentials,
       rawBookingData,
-      bookingInfo: {
-        name: fullName,
-        email: bookerEmail,
-        eventName: "Cal.com lead",
-      },
+      bookingInfo: { name: fullName, email: bookerEmail },
       isTeamEventType,
-    });
-
-    // Unused until we deploy to trigger.dev production
-    // for now we only enable for cal.com org and we keep our current email system
-    // cal.com org members will see emails in double while we test
-    if (ENABLE_ASYNC_TASKER && !noEmail) {
-      try {
-        if (orgId) {
-          const hasTeamFeature = await deps.featuresRepository.checkIfTeamHasFeature(
-            orgId,
-            "booking-email-sms-tasker"
-          );
-          if (hasTeamFeature) {
-            await deps.bookingEmailAndSmsTasker.send({
-              action: bookingEmailsAndSmsTaskerAction,
-              schedulingType: evtWithMetadata.eventType.schedulingType,
-              payload: {
-                bookingId: booking.id,
-                conferenceCredentialId,
-                platformClientId,
-                platformRescheduleUrl,
-                platformCancelUrl,
-                platformBookingUrl,
-                isRescheduledByBooker: reqBody.rescheduledBy === bookerEmail,
-              },
-            });
-          }
-        }
-      } catch (err) {
-        tracingLogger.error("bookingEmailAndSmsTasker error:", err);
-      }
-    }
-  }
-
+    },
+    tasker: {
+      action: bookingEmailsAndSmsTaskerAction,
+      conferenceCredentialId,
+      platformClientId,
+      platformRescheduleUrl,
+      platformCancelUrl,
+      platformBookingUrl,
+      isRescheduledByBooker: reqBody.rescheduledBy === bookerEmail,
+    },
+    prismaClient: deps.prismaClient,
+    featuresRepository: deps.featuresRepository,
+    bookingEmailAndSmsTasker: deps.bookingEmailAndSmsTasker,
+    traceContext,
+    logger: tracingLogger,
+  });
   // TODO: Refactor better so this booking object is not passed
   // all around and instead the individual fields are sent as args.
   const bookingResponse = {
@@ -2819,7 +1532,7 @@ async function handler(
  * We are open to renaming it to something more descriptive.
  */
 export class RegularBookingService implements IBookingService {
-  constructor(private readonly deps: IBookingServiceDependencies) { }
+  constructor(private readonly deps: IBookingServiceDependencies) {}
 
   async createBooking(input: { bookingData: CreateRegularBookingData; bookingMeta?: CreateBookingMeta }) {
     return handler({ bookingData: input.bookingData, ...input.bookingMeta }, this.deps);

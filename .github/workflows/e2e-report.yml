@@ -16,9 +16,10 @@ jobs:
   get-pr-info:
     name: Get PR Info
     runs-on: ubuntu-latest
-    # For workflow_run: only run if the triggering workflow failed
+    # For workflow_run: only run if the triggering workflow failed on a same-repo PR
+    # (fork PRs run PR Update from their own workflow files, so their artifacts are untrusted)
     # For workflow_dispatch: always run (inputs are provided manually)
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_repository.full_name == github.repository) }}
     permissions:
       actions: read
       pull-requests: read
@@ -201,7 +202,7 @@ jobs:
   publish-report:
     name: Publish HTML report
     needs: [get-pr-info, merge-reports]
-    if: ${{ needs.get-pr-info.outputs.pr-number != '' }}
+    if: ${{ github.repository == 'calcom/cal.com' && needs.get-pr-info.outputs.pr-number != '' }}
     uses: ./.github/workflows/publish-report.yml
     with:
       head_branch: ${{ needs.get-pr-info.outputs.head-branch }}

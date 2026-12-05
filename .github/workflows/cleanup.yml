@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   delete_reports:
+    if: github.repository == 'calcom/cal.com'
     name: Delete Reports
     runs-on: ubuntu-latest
     env:
