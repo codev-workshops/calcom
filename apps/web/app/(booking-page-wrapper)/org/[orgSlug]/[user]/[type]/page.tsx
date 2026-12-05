@@ -1,26 +1,22 @@
-import { CustomI18nProvider } from "app/CustomI18nProvider";
-import { withAppDirSsr } from "app/WithAppDirSsr";
-import type { PageProps } from "app/_types";
-import { generateMeetingMetadata } from "app/_utils";
-import { cookies, headers } from "next/headers";
-
 import { getOrgFullOrigin } from "@calcom/features/ee/organizations/lib/orgDomains";
 import { loadTranslations } from "@calcom/lib/server/i18n";
-
-import { buildLegacyCtx, decodeParams } from "@lib/buildLegacyCtx";
+import { decodeParams } from "@lib/buildLegacyCtx";
 import { getServerSideProps } from "@lib/org/[orgSlug]/[user]/[type]/getServerSideProps";
+import type { PageProps } from "app/_types";
+import { generateMeetingMetadata } from "app/_utils";
+import { CustomI18nProvider } from "app/CustomI18nProvider";
+import { withRequestCachedAppDirSsr } from "app/WithAppDirSsr";
 
 import type { PageProps as TeamTypePageProps } from "~/team/type-view";
 import TeamTypePage from "~/team/type-view";
-import UserTypePage from "~/users/views/users-type-public-view";
 import type { PageProps as UserTypePageProps } from "~/users/views/users-type-public-view";
+import UserTypePage from "~/users/views/users-type-public-view";
 
 export type OrgTypePageProps = UserTypePageProps | TeamTypePageProps;
-const getData = withAppDirSsr<OrgTypePageProps>(getServerSideProps);
+const getData = withRequestCachedAppDirSsr<OrgTypePageProps>(getServerSideProps);
 
 export const generateMetadata = async ({ params, searchParams }: PageProps) => {
-  const legacyCtx = buildLegacyCtx(await headers(), await cookies(), await params, await searchParams);
-  const props = await getData(legacyCtx);
+  const props = await getData(await params, await searchParams);
 
   const { booking, isSEOIndexable = true, eventData, isBrandingHidden } = props;
   const rescheduleUid = booking?.uid;
@@ -62,9 +58,7 @@ export const generateMetadata = async ({ params, searchParams }: PageProps) => {
 };
 
 const ServerPage = async ({ params, searchParams }: PageProps) => {
-  const props = await getData(
-    buildLegacyCtx(await headers(), await cookies(), await params, await searchParams)
-  );
+  const props = await getData(await params, await searchParams);
 
   const eventLocale = props.eventData?.interfaceLanguage;
   const ns = "common";

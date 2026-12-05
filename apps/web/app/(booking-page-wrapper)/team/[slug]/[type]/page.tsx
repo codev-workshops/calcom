@@ -1,19 +1,15 @@
-import { CustomI18nProvider } from "app/CustomI18nProvider";
-import { withAppDirSsr } from "app/WithAppDirSsr";
-import type { PageProps, Params, SearchParams } from "app/_types";
-import { generateMeetingMetadata } from "app/_utils";
-import { cookies, headers } from "next/headers";
-
 import { getOrgFullOrigin } from "@calcom/features/ee/organizations/lib/orgDomains";
 import { FeaturesRepository } from "@calcom/features/flags/features.repository";
 import { loadTranslations } from "@calcom/lib/server/i18n";
 import { prisma } from "@calcom/prisma";
-
-import { buildLegacyCtx, decodeParams } from "@lib/buildLegacyCtx";
+import { decodeParams } from "@lib/buildLegacyCtx";
 import { getServerSideProps } from "@lib/team/[slug]/[type]/getServerSideProps";
-
-import LegacyPage from "~/team/type-view";
+import type { PageProps, Params, SearchParams } from "app/_types";
+import { generateMeetingMetadata } from "app/_utils";
+import { CustomI18nProvider } from "app/CustomI18nProvider";
+import { withRequestCachedAppDirSsr } from "app/WithAppDirSsr";
 import type { PageProps as LegacyPageProps } from "~/team/type-view";
+import LegacyPage from "~/team/type-view";
 
 import CachedTeamBooker, {
   generateMetadata as generateCachedMetadata,
@@ -43,8 +39,7 @@ export const generateMetadata = async ({ params, searchParams }: PageProps) => {
     return await generateCachedMetadata({ params, searchParams });
   }
 
-  const legacyCtx = buildLegacyCtx(await headers(), await cookies(), await params, await searchParams);
-  const props = await getData(legacyCtx);
+  const props = await getData(await params, await searchParams);
   const { booking, isSEOIndexable, eventData, isBrandingHidden } = props;
 
   const profileName = eventData?.profile?.name ?? "";
@@ -79,16 +74,14 @@ export const generateMetadata = async ({ params, searchParams }: PageProps) => {
   };
 };
 
-const getData = withAppDirSsr<LegacyPageProps>(getServerSideProps);
+const getData = withRequestCachedAppDirSsr<LegacyPageProps>(getServerSideProps);
 
 const ServerPage = async ({ params, searchParams }: PageProps) => {
   if (await isCachedTeamBookingEnabled(await params, await searchParams)) {
     return await CachedTeamBooker({ params, searchParams });
   }
 
-  const props = await getData(
-    buildLegacyCtx(await headers(), await cookies(), await params, await searchParams)
-  );
+  const props = await getData(await params, await searchParams);
 
   const eventLocale = props.eventData?.interfaceLanguage;
   if (eventLocale) {

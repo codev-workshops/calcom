@@ -1,22 +1,17 @@
-import { CustomI18nProvider } from "app/CustomI18nProvider";
-import { withAppDirSsr } from "app/WithAppDirSsr";
-import type { PageProps } from "app/_types";
-import { generateMeetingMetadata } from "app/_utils";
-import { headers, cookies } from "next/headers";
-
 import { getOrgFullOrigin } from "@calcom/features/ee/organizations/lib/orgDomains";
 import { loadTranslations } from "@calcom/lib/server/i18n";
-
-import { buildLegacyCtx, decodeParams } from "@lib/buildLegacyCtx";
-
+import { decodeParams } from "@lib/buildLegacyCtx";
 import { getServerSideProps } from "@server/lib/[user]/[type]/getServerSideProps";
+import type { PageProps } from "app/_types";
+import { generateMeetingMetadata } from "app/_utils";
+import { CustomI18nProvider } from "app/CustomI18nProvider";
+import { withRequestCachedAppDirSsr } from "app/WithAppDirSsr";
 
 import type { PageProps as LegacyPageProps } from "~/users/views/users-type-public-view";
 import LegacyPage from "~/users/views/users-type-public-view";
 
 export const generateMetadata = async ({ params, searchParams }: PageProps) => {
-  const legacyCtx = buildLegacyCtx(await headers(), await cookies(), await params, await searchParams);
-  const props = await getData(legacyCtx);
+  const props = await getData(await params, await searchParams);
 
   const { booking, isSEOIndexable = true, eventData, isBrandingHidden } = props;
   const rescheduleUid = booking?.uid;
@@ -50,11 +45,10 @@ export const generateMetadata = async ({ params, searchParams }: PageProps) => {
     },
   };
 };
-const getData = withAppDirSsr<LegacyPageProps>(getServerSideProps);
+const getData = withRequestCachedAppDirSsr<LegacyPageProps>(getServerSideProps);
 
 const ServerPage = async ({ params, searchParams }: PageProps) => {
-  const legacyCtx = buildLegacyCtx(await headers(), await cookies(), await params, await searchParams);
-  const props = await getData(legacyCtx);
+  const props = await getData(await params, await searchParams);
 
   const locale = props.eventData?.interfaceLanguage;
   if (locale) {
