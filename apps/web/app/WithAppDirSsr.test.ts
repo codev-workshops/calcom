@@ -4,13 +4,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { withRequestCachedAppDirSsr } from "./WithAppDirSsr";
 
 vi.mock("react", () => ({
-  // Mimics React's per-request `cache`: memoizes by argument identity.
+  // Mimics React's per-request `cache`: memoizes by argument identity (Object.is), not by value.
   cache: <Args extends unknown[], R>(fn: (...args: Args) => R) => {
-    const results = new Map<string, R>();
+    const entries: { args: Args; result: R }[] = [];
     return (...args: Args) => {
-      const key = JSON.stringify(args);
-      if (!results.has(key)) results.set(key, fn(...args));
-      return results.get(key) as R;
+      const hit = entries.find(
+        (entry) => entry.args.length === args.length && entry.args.every((arg, i) => Object.is(arg, args[i]))
+      );
+      if (hit) return hit.result;
+      const result = fn(...args);
+      entries.push({ args, result });
+      return result;
     };
   },
 }));
