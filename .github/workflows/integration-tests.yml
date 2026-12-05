@@ -45,7 +45,7 @@ jobs:
   integration:
     timeout-minutes: 20
     name: Integration
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'calcom/cal.com' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     services:
       postgres:
         image: postgres:13
