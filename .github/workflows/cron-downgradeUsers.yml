@@ -9,6 +9,7 @@ on:
     - cron: "0 0 1 * *"
 jobs:
   cron-downgradeUsers:
+    if: github.repository == 'calcom/cal.com'
     env:
       APP_URL: ${{ secrets.APP_URL }}
       CRON_API_KEY: ${{ secrets.CRON_API_KEY }}

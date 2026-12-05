@@ -9,6 +9,7 @@ concurrency:
 
 jobs:
   i18n:
+    if: github.repository == 'calcom/cal.com'
     name: Run i18n
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
